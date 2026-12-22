@@ -53,4 +53,4 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 
 ## License
 
-Scripts, configs and code: [MIT](LICENSE). Text and tables: [CC BY 4.0](LICENSE-docs.md). Models, llama.cpp and Strata have their own licenses and are not included.
+Everything in this repository is [MIT](LICENSE) licensed: text, tables, configs and code. Models, llama.cpp and Strata have their own licenses and are not included.
