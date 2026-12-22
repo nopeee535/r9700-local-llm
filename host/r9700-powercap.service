@@ -1,0 +1,6 @@
+[Unit]
+Description=Set the R9700 power limit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/r9700-powercap

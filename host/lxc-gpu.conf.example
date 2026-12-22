@@ -1,0 +1,7 @@
+# /etc/pve/lxc/<CTID>.conf, GPU-related lines of an unprivileged Debian 13 container.
+# gid = the "render" group INSIDE the container: getent group render
+unprivileged: 1
+features: nesting=1
+dev0: /dev/dri/renderD128,gid=992
+# only needed for ROCm/HIP:
+dev1: /dev/kfd,gid=992

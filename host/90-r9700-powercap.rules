@@ -1,0 +1,4 @@
+# Radeon AI PRO R9700: power limit 210 W (default 300 W, minimum 210 W)
+SUBSYSTEM=="hwmon", ATTRS{vendor}=="0x1002", ATTRS{device}=="0x7551", ATTR{power1_cap}="210000000"
+# Set the limit again after a GPU reset ("device wedged" uevent)
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ENV{WEDGED}=="?*", ATTRS{vendor}=="0x1002", ATTRS{device}=="0x7551", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r9700-powercap.service"

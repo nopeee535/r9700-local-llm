@@ -1,0 +1,75 @@
+# Strata on the R9700 (HIP, Linux)
+
+[Strata](https://github.com/Niko1221/Strata) is a separate inference engine that keeps mixture-of-experts models partly on the card. It changes quickly. **Everything here is tied to the version named next to it.**
+
+## Short version
+
+| Model | Version | Result on this card |
+|---|---|---|
+| Qwen4-35B-A3B | `strata-q4-lite` 0.1.78/0.1.79, own build | Very good. My daily engine from 11 to 22 December 2026 |
+| Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts |
+| Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
+| Muse Glimmer 1.5 | 0.1.90 | Not usable with 2 slots |
+| Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
+
+From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.
+
+## Main engine on Linux: stalls and crashes
+
+Reported in [#10080](https://github.com/Niko1221/Strata/issues/10080). Qwen4-35B-A3B Balanced, 512K context, `--kv int8`, MTP. Each arm is a fresh start, a warm-up and up to four cold prompts of about 33K tokens. The run ends at the first failure.
+
+| Engine, arm | Prompt reading (t/s) | Failure |
+|---|---|---|
+| 0.1.84, `--prefill 4096` | 485, 266, 262 ¹ | stall after prompt 3 |
+| 0.1.84, `--prefill 8192` | 349 | stall at prompt 2 |
+| 0.1.84, `GPU_MAX_HW_QUEUES=2` | 889 | stall at prompt 2 |
+| 0.1.84, 2 slots, `STRATA_SLOT_KV_ELASTIC=1` | – | stall at prompt 1 |
+| 0.1.89, official package, run 1 | – | crash at prompt 1 |
+| 0.1.89, official package, run 2 | **3,010**, 1,336 | crash at prompt 3 |
+
+¹ A download was writing to the same disk during this arm.
+
+- **During a stall the card is idle:** 0 % busy, 12 W, clock asleep. The work never reaches the hardware, so this is not a slow kernel.
+- **0.1.89 crashes instead of stalling:** `prefill copy_i32: an illegal memory access was encountered`, with a matching page fault in the kernel log. This was on Linux 7.3.8, which already has the [TLB fix](r9700.md#stale-gpu-translations-before-linux-738).
+- **Fixed slot memory:** with `--batch 2` at 512K, the two slots reserve 11.96 GiB, and only 41 % of the experts stay on the card. `STRATA_SLOT_KV_ELASTIC=1` reduced this to 0.71 GiB, with all experts on the card. I could not test it under load because of the stall.
+- **`--kv-grow` is removed by the server** on gfx1200/1201 under Linux. Check the start lines in the log to see what really runs.
+
+## Qwen4 with `strata-q4-lite`
+
+Numbers against llama.cpp are on the [model page](models/qwen4-35b-a3b.md). What I learned:
+
+- **Two slots without MTP are slow.** The stock engine only drafts for a single request. Two requests got 24 t/s each, less in total than one alone. With MTP in both slots (my local change) it was 128–132 t/s in total for code.
+- **Moving experts to RAM is what hurts, not context length.** One chat at 250K still ran at 119–134 t/s. Two chats at 250K each pushed 24 % of the experts to RAM, and each slot fell to 25–31 t/s.
+- **`STRATA_Q4_ELASTIC_KEEP=0`** returns memory to the experts when a context ends. It needs Linux 7.3.8 or newer, or a workaround in the engine. On older kernels it crashed here, reproducibly.
+- **Prefix cache:** long answers and pictures in the history caused full re-reads in the stock versions I tested ([#7966](https://github.com/Niko1221/Strata/issues/7966), [#8507](https://github.com/Niko1221/Strata/issues/8507)).
+
+## Inkling 2 Mini
+
+- An intermittent `illegal memory access` appeared with 0.1.72 ([#6738](https://github.com/Niko1221/Strata/issues/6738)), with and without pictures. I had not seen it with 0.1.70.
+- Large pictures take a lot of VRAM that is not returned. `"inkling_image_max_mp": 1.5` in the run config reduced a 2160p screenshot from 5,288 to about 1,050 tokens and from 10.6 to 3 s.
+
+## Muse Glimmer 1.5
+
+Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together only got 47 t/s, with protocol errors and answers mixed up between requests ([#10851](https://github.com/Niko1221/Strata/issues/10851)). I use llama.cpp for this model.
+
+## Setup traps
+
+- The setup sized `--resident-experts` from the RAM the container sees, not from what the host has free. Result: OOM kill. Set `--resident-budget-gib` yourself.
+- Setup writes port 8080 by default.
+- `model_name` selects the model family. With the short name `qwen4-35b-a3b`, the 0.2.34 move assumed the wrong size tier. Use the full name and add the short one under `aliases`.
+- `/slots` reported `is_processing` incorrectly in the versions I used. `/metrics` has the real state under `live.slots`.
+- `id_slot` is ignored in stock `strata-q4-lite`; Strata picks a slot by prefix.
+- After a watchdog abort, `/health` shows `loaded: false` until the next request restarts the engine. That is intended.
+- To test an own engine build, point `STRATA_COMPONENTS_DIR` to a separate folder instead of changing the installed one.
+
+## My upstream reports
+
+| Item | Topic | State on 22 December 2026 |
+|---|---|---|
+| [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
+| [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | open |
+| [#9381](https://github.com/Niko1221/Strata/issues/9381) | Honour `id_slot` in `strata-q4-lite` | open |
+| [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | open |
+| [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | open |
+
+My daily build contained changes from other contributors' pull requests as well as my own, so I do not publish it as a patch here.

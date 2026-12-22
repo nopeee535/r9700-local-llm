@@ -1,0 +1,13 @@
+#!/bin/sh
+# Sets the power limit of the Radeon AI PRO R9700 (PCI 1002:7551) if it differs, for example after a GPU reset.
+CAP=210000000   # microwatts, 210-300 W allowed
+for d in /sys/bus/pci/devices/*; do
+  [ "$(cat "$d/vendor" 2>/dev/null)" = "0x1002" ] && [ "$(cat "$d/device" 2>/dev/null)" = "0x7551" ] || continue
+  for f in "$d"/hwmon/hwmon*/power1_cap; do
+    [ -w "$f" ] || continue
+    old=$(cat "$f")
+    [ "$old" = "$CAP" ] && continue
+    echo "$CAP" > "$f" && logger -t r9700-powercap "power1_cap $((old / 1000000)) W -> $((CAP / 1000000)) W"
+  done
+done
+exit 0
