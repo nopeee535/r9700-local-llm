@@ -81,7 +81,18 @@ Models with recurrent layers (Qwen3.8, Qwen4) can only resume a prompt at a save
 
 I use `q8_0` for K and V. `f16` did not fit for my context sizes. `q4_0` would allow a 2M pool for Glimmer, but I did not want to risk quality and did not measure it.
 
-New on 22 December 2026, after my build: [#35377](https://github.com/ggml-org/llama.cpp/pull/35377) adds flash attention with an FP8 KV cache on Vulkan. The PR reports faster prompt reading and decoding on an R9700 than with `f16`, at some cost in accuracy. I have not tested it.
+**FP8 instead of `q8_0`** ([#35377](https://github.com/ggml-org/llama.cpp/pull/35377), merged on 22 December 2026) only helped with long context. Muse Glimmer, b13649, 1.25M pool, 210 W, temperature 0, one run each:
+
+| | `q8_0` | `f8_e4m3` |
+|---|---|---|
+| Code / prose, one request | 75.6 / 39.9 t/s | 75.1 / 40.5 t/s |
+| 4 requests, total | 84.5 t/s | 79.6 t/s |
+| Reading 32K / 94K tokens | 902 / 791 t/s | 927 / 861 t/s |
+| Decode after 32K / 94K tokens | 69.9 / 59.4 t/s | 74.5 / 64.3 t/s |
+| Hidden codes found, 32K / 94K | 10 of 10 / 10 of 10 | 10 of 10 / 10 of 10 |
+| VRAM | 29,139 MiB | 28,557 MiB |
+
+The PR says that FP8 costs some accuracy, so I stay with `q8_0`. The DFlash drafter does not support FP8 and needs `-ctkd q8_0 -ctvd q8_0`.
 
 ## Memory and the microbatch
 

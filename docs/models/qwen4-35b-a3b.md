@@ -63,3 +63,4 @@ The cause was [Strata #7966](https://github.com/Niko1221/Strata/issues/7966). A 
 
 - **Stray Chinese words** appeared in 6 of 82 German chat answers. A `logit_bias` on the CJK tokens stopped it without measurable cost. The side effect is that real Chinese quotes no longer work.
 - **Loops in long sessions:** the template keeps all old reasoning. One 140K session built up a growing "hmm" pattern. Compacting the session or starting a new one helped.
+- **Strata's main engine** passed short tests on 23 December 2026 with one slot, at 84–121 t/s for code and 58–85 for prose (210 W). It needs a switch or an own build, see [strata.md](../strata.md#update-23-december-2026-what-stops-the-crash).

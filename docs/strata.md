@@ -7,7 +7,7 @@
 | Model | Version | Result on this card |
 |---|---|---|
 | Qwen4-35B-A3B | `strata-q4-lite` 0.1.78/0.1.79, own build | Very good. My daily engine from 11 to 22 December 2026 |
-| Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts |
+| Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts. [Stable in short tests](#update-23-december-2026-what-stops-the-crash) with a switch or an own build of v0.2.40 |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
 | Muse Glimmer 1.5 | 0.1.90 | Not usable with 2 slots |
 | Mistral 5 Nano 95B | 0.1.88 | 70 / 60 t/s with one slot, twice as fast as llama.cpp. [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
@@ -35,7 +35,22 @@ Reported in [#10080](https://github.com/Niko1221/Strata/issues/10080). Qwen4-35B
 - **Fixed slot memory:** with `--batch 2` at 512K, the two slots reserve 11.96 GiB, and only 41 % of the experts stay on the card. `STRATA_SLOT_KV_ELASTIC=1` reduced this to 0.71 GiB, with all experts on the card. I could not test it under load because of the stall.
 - **`--kv-grow` is removed by the server** on gfx1200/1201 under Linux. Check the start lines in the log to see what really runs.
 
-**A possible workaround, not tested here:** in [#7242](https://github.com/Niko1221/Strata/issues/7242) a user with two R9700 cards traced similar stalls and page faults to the fast R9700 path, the default since v0.2.37. With `STRATA_R9700_Q4_EXACT=1`, v0.2.38 finished 4 of 4 prompts of about 33K tokens at 2,480–3,330 t/s. It cannot explain my stalls with 0.1.84 (v0.2.34), which is older than that default.
+### Update, 23 December 2026: what stops the crash
+
+With `STRATA_R9700_Q4_EXACT=1` the page fault did not come back. The switch selects the exact mode of the R9700 path instead of the fast mode, the default since v0.2.37. The idea comes from [#7242](https://github.com/Niko1221/Strata/issues/7242), where a user with two R9700 cards found it.
+
+v0.2.40 still ships engine 0.1.89 for Qwen4 on this card. So I also built the `q4_lite` engine from the v0.2.40 tag. Server v0.2.40, 210 W, one slot, 512K context, MTP. Each start is fresh and gets 4 cold prompts of about 33.6K tokens with a hidden code word.
+
+| Engine | Switch | Starts | Long prompts passed | Code, t/s | Prose, t/s | Prompt reading, t/s |
+|---|---|---|---|---|---|---|
+| 0.1.89, official | off | 1 | **0, page fault at prompt 1** | 115 | 80 | – |
+| 0.1.89, official | on | 2 | 8 of 8 | 100 / 108 | 85 / 65 | 2,280–4,154 / 1,308–1,895 |
+| own build of v0.2.40 | off | 2 | 8 of 8 | 121 / 84 | 68 / 59 | 1,925–3,834 / 1,458–2,144 |
+| own build of v0.2.40 | on | 2 | 8 of 8 | 102 / 99 | 70 / 58 | 1,227–1,872 / 3,813–4,709 |
+
+- The code word was right in all 24 prompts that finished.
+- **Do not compare the speed of the rows.** Prompt reading varied up to about 3× between fresh starts of the same setting, and I do not know why.
+- Not tested: several slots and long runs. It also does not explain the stalls with 0.1.84, which is older than the fast path default.
 
 ## Qwen4 with `strata-q4-lite`
 
