@@ -13,6 +13,7 @@ export MODELS=~/models
 | `muse-glimmer-1.5-30b.sh` | 1.25M | 4 | daily model since 22 December 2026 |
 | `qwen4-35b-a3b.sh` | 512K | 2 | tested to the VRAM limit |
 | `qwen3.8-27b.sh` | 288K | 2 | former daily model |
+| `mistral-5-nano.sh` | 128K | 1 | test, larger than the card |
 | `inkling-2-mini.sh` | 576K | 2 | tested to the VRAM limit |
 
 - The server listens on `127.0.0.1:8081`. It has no authentication, so put a proxy in front before you open it to a network.

@@ -10,6 +10,7 @@
 | Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
 | Muse Glimmer 1.5 | 0.1.90 | Not usable with 2 slots |
+| Mistral 5 Nano 95B | 0.1.88 | 70 / 60 t/s with one slot, twice as fast as llama.cpp. [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
 | Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
 
 From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.
@@ -34,6 +35,8 @@ Reported in [#10080](https://github.com/Niko1221/Strata/issues/10080). Qwen4-35B
 - **Fixed slot memory:** with `--batch 2` at 512K, the two slots reserve 11.96 GiB, and only 41 % of the experts stay on the card. `STRATA_SLOT_KV_ELASTIC=1` reduced this to 0.71 GiB, with all experts on the card. I could not test it under load because of the stall.
 - **`--kv-grow` is removed by the server** on gfx1200/1201 under Linux. Check the start lines in the log to see what really runs.
 
+**A possible workaround, not tested here:** in [#7242](https://github.com/Niko1221/Strata/issues/7242) a user with two R9700 cards traced similar stalls and page faults to the fast R9700 path, the default since v0.2.37. With `STRATA_R9700_Q4_EXACT=1`, v0.2.38 finished 4 of 4 prompts of about 33K tokens at 2,480–3,330 t/s. It cannot explain my stalls with 0.1.84 (v0.2.34), which is older than that default.
+
 ## Qwen4 with `strata-q4-lite`
 
 Numbers against llama.cpp are on the [model page](models/qwen4-35b-a3b.md). What I learned:
@@ -50,11 +53,11 @@ Numbers against llama.cpp are on the [model page](models/qwen4-35b-a3b.md). What
 
 ## Muse Glimmer 1.5
 
-Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together only got 47 t/s, with protocol errors and answers mixed up between requests ([#10851](https://github.com/Niko1221/Strata/issues/10851)). I use llama.cpp for this model.
+Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together only got 47 t/s, with protocol errors and answers mixed up between requests ([#10851](https://github.com/Niko1221/Strata/issues/10851)). I use llama.cpp for this model. As of 23 December 2026 the issue is still open, after v0.2.39 and v0.2.40.
 
 ## Setup traps
 
-- The setup sized `--resident-experts` from the RAM the container sees, not from what the host has free. Result: OOM kill. Set `--resident-budget-gib` yourself.
+- The setup sized `--resident-experts` from the RAM the container sees, not from what the host has free. Result: OOM kill. Set `--resident-budget-gib` yourself. Mistral 5 Nano has the same problem with [other options](models/mistral-5-nano.md#read-this-before-you-start-strata).
 - Setup writes port 8080 by default.
 - `model_name` selects the model family. With the short name `qwen4-35b-a3b`, the 0.2.34 move assumed the wrong size tier. Use the full name and add the short one under `aliases`.
 - `/slots` reported `is_processing` incorrectly in the versions I used. `/metrics` has the real state under `live.slots`.
@@ -64,7 +67,7 @@ Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together o
 
 ## My upstream reports
 
-| Item | Topic | State on 22 December 2026 |
+| Item | Topic | State on 23 December 2026 |
 |---|---|---|
 | [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
 | [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | open |

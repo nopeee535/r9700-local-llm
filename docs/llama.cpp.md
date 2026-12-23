@@ -81,6 +81,8 @@ Models with recurrent layers (Qwen3.8, Qwen4) can only resume a prompt at a save
 
 I use `q8_0` for K and V. `f16` did not fit for my context sizes. `q4_0` would allow a 2M pool for Glimmer, but I did not want to risk quality and did not measure it.
 
+New on 22 December 2026, after my build: [#35377](https://github.com/ggml-org/llama.cpp/pull/35377) adds flash attention with an FP8 KV cache on Vulkan. The PR reports faster prompt reading and decoding on an R9700 than with `f16`, at some cost in accuracy. I have not tested it.
+
 ## Memory and the microbatch
 
 Compute buffers can grow with the pool. For Qwen4 with a 512K pool, `-ub 512` needs 1.53 GiB and `-ub 256` 0.82 GiB, at about 10 % slower prompt reading. For Glimmer, `-ub 2048` gave 3 % and cost 1.1 GiB.

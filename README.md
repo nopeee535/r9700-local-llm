@@ -2,11 +2,11 @@
 
 Measurements, configs and pitfalls from running local models every day on one **AMD Radeon AI PRO R9700 (32 GB, RDNA4, gfx1201)** under Linux, with [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan) and [Strata](https://github.com/Niko1221/Strata) (HIP).
 
-These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 22 December 2026.
+These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 23 December 2026.
 
 ## Results at a glance
 
-Single-request decode on short prompts, in tokens per second. Card limited to 220 W. **Rows use different prompts and settings, so read them as an orientation, not a ranking.** The linked pages have the details.
+Single-request decode on short prompts, in tokens per second. Card limited to 220 W, Mistral 5 Nano to 210 W. **Rows use different prompts and settings, so read them as an orientation, not a ranking.** The linked pages have the details.
 
 | Model | Engine | Code / prose | Two or more requests | Largest context tested |
 |---|---|---|---|---|
@@ -15,6 +15,8 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 375K (one chat, stock 0.1.75.1) |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | llama.cpp, no drafter | 44 (code) | 2 slots: 70 in total | 455K |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | Strata + DFlash 2 | 95 (code) | 2 slots: 84–87 in total | 400K + 150K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata | 70 / 60 | one request only | 59K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | llama.cpp | 32 / 27 | – | 8K |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) (dense) | llama.cpp + MTP | about 60 (code) | – | 230K + 58K |
 
 ## What I would tell someone with the same card
@@ -25,6 +27,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 4. **Check the clock when speed drops for no reason.** The card sometimes stays near 1.8 GHz at about 90 W. [Symptoms](docs/r9700.md#the-clock-sometimes-stays-low)
 5. **Measure drafters on your own text.** The same drafter gained 3 % on code and lost 27 % on prose. [Comparison](docs/llama.cpp.md#drafters-code-is-not-prose)
 6. **Prefix cache beats raw speed for agents.** One engine decoded 21 % faster and still took 35 % longer for an agent task, because it kept re-reading the conversation. [The run](docs/models/qwen4-35b-a3b.md#agent-run-why-the-cache-matters)
+7. **Limit the RAM of an engine yourself when it runs in a container.** Strata planned with the container's 32 GB and ran the whole host out of memory. [What helped](docs/models/mistral-5-nano.md#read-this-before-you-start-strata)
 
 ## Contents
 
@@ -49,7 +52,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 | Host | Minisforum MS-01, i9-12900H, GPU connected through OCuLink, Resizable BAR on |
 | Virtualisation | Proxmox VE, unprivileged Debian 13 container with 4 cores. RAM grew from 16 to 32 GB during the tests |
 | Kernel / Mesa | Linux 7.3.8 since 11 December 2026 (7.0.x before), Mesa 26.1.6 from trixie-backports |
-| Power limit | 220 W for all results unless stated otherwise, 210 W since 22 December 2026 |
+| Power limit | 220 W for all results unless stated otherwise, 210 W since the evening of 22 December 2026 |
 
 ## License
 
