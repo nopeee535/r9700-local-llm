@@ -15,7 +15,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 375K (one chat, stock 0.1.75.1) |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | llama.cpp, no drafter | 44 (code) | 2 slots: 70 in total | 455K |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | Strata + DFlash 2 | 95 (code) | 2 slots: 84–87 in total | 400K + 150K |
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata, `IQ2_S`, vision | 67 / 71 | one request only ([own batching test](docs/models/mistral-5-nano.md#batching-an-experiment)) | 468K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.42, `IQ2_S`, vision, 512K | 80 / 73 at temperature 0, 49 / 47 at 0.7 | one request only ([own batching test](docs/models/mistral-5-nano.md#batching-an-experiment)) | 468K |
 | [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE) | llama.cpp, `IQ2_S`, text only | 69 / 86 | – | 8K |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) (dense) | llama.cpp + MTP | about 60 (code) | – | 230K + 58K |
 
@@ -28,6 +28,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 5. **Measure drafters on your own text.** The same drafter gained 3 % on code and lost 27 % on prose. [Comparison](docs/llama.cpp.md#drafters-code-is-not-prose)
 6. **Prefix cache beats raw speed for agents.** One engine decoded 21 % faster and still took 35 % longer for an agent task, because it kept re-reading the conversation. [The run](docs/models/qwen4-35b-a3b.md#agent-run-why-the-cache-matters)
 7. **Limit the RAM of an engine yourself when it runs in a container.** Strata planned with the container's 32 GB and ran the whole host out of memory. [What helped](docs/models/mistral-5-nano.md#read-this-before-you-start-strata)
+8. **On a slow PCIe link, let the CPU compute the experts that do not fit.** Strata only does this by itself with 8 cores or more. [The switch and the numbers](docs/models/mistral-5-nano.md#update-25-december-2026-strata-v0242)
 
 ## Contents
 

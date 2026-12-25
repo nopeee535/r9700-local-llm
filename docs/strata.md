@@ -10,7 +10,7 @@
 | Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts. [Stable in short tests](#update-23-december-2026-what-stops-the-crash) with a switch or an own build of v0.2.40 |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
 | Muse Glimmer 1.5 | 0.1.93 (v0.2.41) | Fast with one slot, slow at long context with four. [Numbers](#muse-glimmer-15) |
-| Mistral 5 Nano 95B | 0.1.93 (v0.2.41) | 67 / 71 t/s with `IQ2_S`, vision and up to 512K, one request at a time. [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
+| Mistral 5 Nano 95B | 0.1.94 (v0.2.42) | About 80 / 73 t/s at temperature 0 with `IQ2_S`, vision and 512K, one request at a time. [Needs a switch on a slow PCIe link](models/mistral-5-nano.md#update-25-december-2026-strata-v0242). [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
 | Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
 
 From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.

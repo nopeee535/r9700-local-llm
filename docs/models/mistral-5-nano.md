@@ -1,8 +1,48 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B)
 
-Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **Tested from 22 to 24 December 2026, not in daily use.**
+Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **Tested from 22 to 25 December 2026, not in daily use.**
 
-**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but it handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata).
+**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but it handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
+
+## Update 25 December 2026: Strata v0.2.42
+
+`IQ2_S`, engine 0.1.94, 210 W, one slot, 512K, KV `q8_0`, vision on the card.
+
+**Set `NCX_CPU_EXPERTS` if your PCIe link is slow and you have fewer than 8 cores.** My card sits on OCuLink, and Strata measured 6.6 GB/s to it. When an expert is not in VRAM, Strata copies it over that link. It can compute it on the CPU instead, but only does so by default with 8 cores or more. My container has 4. `NCX_CPU_EXPERTS=4` switches it on, and this was the cause of the [hard edge](#batching-an-experiment) I could not explain before.
+
+| Setup, t/s in two runs | Code, temp 0 | Prose, temp 0 | Code, temp 0.7 | Prose, temp 0.7 | Reading 32.7K |
+|---|---|---|---|---|---|
+| CPU experts, `--vram-reserve-mib 1800` | 67 / 58 | 52 / 45 | 64 / 59 | 49 / 47 | 1,320 |
+| CPU experts, `--vram-reserve-mib 0` | **81 / 79** | **80 / 66** | 51 / 48 | 47 / 47 | 1,186 |
+| same, with the DMTP-5 drafter | 49 / 49 | 66 / 55 | 71 / 77 | 44 / 52 | 1,338 |
+
+The official engine without the switch gave 35–40 t/s for code, 25–31 for prose, and read 32.7K at 990 t/s. The rows above also contain the reading patch described below, so not all of the difference is the switch.
+
+- **Drop `--vram-reserve-mib 1800`.** v0.2.42 keeps about 1.9 GiB more free for vision by itself. With 0, 10,909 instead of 10,028 experts fit, and my small test picture worked (3.9 s). I did not repeat the 4K picture.
+- **Output is no longer repeatable** with CPU experts, not even at temperature 0.
+- The DMTP-5 drafter now loads on Linux. It helped in some runs and hurt in others, so I leave it off.
+- With a reserve of 1800, prompts of 90K and 226K were read at 1,098 and 843 t/s, and the code word was found.
+
+**Do not use the open pull request [#11653](https://github.com/Niko1221/Strata/pull/11653) as it is on this card.** It speeds up reading on RDNA4. In my own build (ROCm 7.10) the full patch produced garbage from 554 tokens on. Without its change to `ncx_hip_dpp.cuh`, the rest worked and raised reading at 32.7K from 989 to 1,308 t/s, with correct code words up to 226K. The tokens differ slightly from an unpatched build.
+
+## Quality compared with Muse Glimmer
+
+25 December 2026. 15 tasks of my own, in German, checked by a script, two rounds each. One request at a time, highest thinking level (`xhigh`), at most 32,000 tokens per answer. Mistral ran in the Strata setup above (reserve 0, no drafter), [Muse Glimmer](muse-glimmer-1.5-30b.md) `UD-Q4_K_XL` in llama.cpp b13700 with DFlash-2.
+
+| | Mistral 5 Nano `IQ2_S` | Muse Glimmer 1.5 `UD-Q4_K_XL` |
+|---|---|---|
+| Correct | **30 of 30** | **29 of 30** |
+| Total time | 72 min | 62 min |
+| Tokens written | 322,807 | 225,678 |
+| Tokens per second, reading included | 75 | 61 |
+
+- **This does not show a better model.** One task apart in two rounds is noise, and at this level the tasks were too easy for both.
+- Muse Glimmer's miss was a diff tool in Python: it reached the 32,000 tokens before writing any code. In the other round it solved the same task with 31,539 tokens.
+- Mistral writes faster but thinks about 40 % longer, so Muse Glimmer finished a little earlier.
+- **The thinking level matters.** At `high`, Mistral got 12 of 15 in one round: a working-day count, a digit-counting problem and a Python output prediction were wrong. At `xhigh` it got 15 of 15, in 36 instead of 17 minutes. I did not test Muse Glimmer at `high`.
+- **Give the answer enough room.** 3 of Muse Glimmer's 30 answers were longer than 16,384 tokens, the limit I use every day.
+
+The tasks: a cron parser, a calculator without `eval`, a TTL cache, applying a unified diff, repairing a thread pool, one SQL query, working days, digit sums, a seating puzzle, dice probability, predicting Python output, tool calls, a text with strict rules, a long log with later corrections, and adding up a delivery note from a picture. Not tested: writing style, general knowledge and long agent runs.
 
 ## `IQ2_S`, 24 December 2026
 
@@ -20,11 +60,11 @@ Mixture of experts, 95.2B parameters in total and 6.7B active, text and image in
 - **Keep all experts on the card in llama.cpp.** `-ncmoe 0` to `3` are the same, because the first three layers have no experts. `-ncmoe 4` fell to 42 / 52 t/s.
 - The MTP drafter slowed llama.cpp down to 27 / 22 t/s, since layers had to move to RAM to make room for it.
 - `-ub 2048` needs a 2.5 GB compute buffer and pushes the model out. Use 256 to 512.
-- I did not compare the answer quality of this file with other quantisations or models.
+- I did not compare the answer quality of this file with other quantisations.
 
 ### 512K context in Strata
 
-KV `q8_0`, about 3.1 GB. The hidden code word was found at every length.
+Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden code word was found at every length.
 
 | Prompt | Reading, t/s | Time | Decode afterwards, t/s |
 |---|---|---|---|
@@ -32,14 +72,24 @@ KV `q8_0`, about 3.1 GB. The hidden code word was found at every length.
 | 249K | 694 | 362 s | 42 |
 | 468K | 472 | 997 s | 37 |
 
-- **Pictures need `--vram-reserve-mib 1800` at 512K.** Without it, requests with a picture failed with HTTP 400 and `image_failed ... out of memory`. With it, short prompts ran at 60 / 65 t/s. A 4K picture peaked at 32,601 of 32,624 MiB, so there is almost no room left.
+- **In v0.2.41, pictures need `--vram-reserve-mib 1800` at 512K.** Without it, requests with a picture failed with HTTP 400 and `image_failed ... out of memory`. With it, short prompts ran at 60 / 65 t/s. A 4K picture peaked at 32,601 of 32,624 MiB, so there is almost no room left.
 - **Switching chats is quick** with `--conversation-cache-mib 1500`: three chats of 29K tokens each came back in 0.4 to 1.0 s. Each one takes 450–500 MiB of RAM, so very long chats do not fit.
 
 ### Batching: an experiment
 
 Strata runs one request at a time with this model, and `--parallel` has no effect. A request for batching was [closed as not planned](https://github.com/Niko1221/Strata/issues/10599). I wanted to know what it would bring, so I built a test command into a separate copy of the engine. **It is a measurement, not a usable server.**
 
-Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter:
+Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
+
+**With CPU experts, 25 December (v0.2.42):**
+
+| Experts on the card | Room left for, with vision | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| 22 GiB | 512K in total | 79–80 | 128 | 186–188 | 191–242 |
+| 19 GiB, short prompts | 1M in total | 70–72 | 74–81 | 93–107 | 95–99 |
+| 19 GiB, longer prompts | 1M in total | 73 | 115–117 | 138–148 | – |
+
+**Without CPU experts, 24 December (v0.2.41):**
 
 | Experts on the card | Room left for, with vision | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|---|
@@ -48,9 +98,9 @@ Each row of a decode step belongs to a different chat. The recurrent and attenti
 | 20.5 GiB, short prompts | in between | 33 | 38 | 42 | – |
 | 19.0 GiB, short prompts | 1M in total | 25–30 | 31–33 | 33–35 | 39–41 |
 
-- **The output was identical** to running each chat alone, 216 of 216 tokens in every run, also with the rows reversed.
-- **There is a hard edge.** With 11,215 of 14,336 experts on the card I still got 60 / 65 t/s, with 10,793 only 33. The hit rate drops from about 95 to 80 %. More RAM (`--ram-gib 9.3`) and `NCX_POOL_HEAT=1` did not help, and I do not know the cause.
-- So two chats of 256K look worthwhile, two of 512K do not.
+- **Without CPU experts, the output was identical** to running each chat alone, 216 of 216 tokens in every run. With them it differs, but it also differs between two runs of a single chat.
+- **There is a hard edge without CPU experts.** With 11,215 of 14,336 experts on the card I still got 60 / 65 t/s, with 10,793 only 33. The hit rate drops from about 95 to 80 %. More RAM (`--ram-gib 9.3`) and `NCX_POOL_HEAT=1` did not help. The cause is the [slow link](#update-25-december-2026-strata-v0242).
+- With CPU experts, two chats of 512K look feasible too. Without them, only two of 256K did.
 - The context sizes are simulated through the size of the expert pool. Each chat had 32K in the test, without vision loaded. Reading a prompt while another chat writes is not measured.
 
 ## Larger files, 22 December 2026
@@ -112,4 +162,4 @@ With these limits the container used 12–14 GB. `Compact` had 78 % of the exper
 
 ## Why I stay with Muse Glimmer
 
-[Muse Glimmer 1.5](muse-glimmer-1.5-30b.md) serves four requests at once, fits completely on the card and leaves the RAM to other services. I have not yet compared the two on harder tasks.
+[Muse Glimmer 1.5](muse-glimmer-1.5-30b.md) serves four requests at once, fits completely on the card and leaves the RAM to other services. On quality the two were [level in my test](#quality-compared-with-muse-glimmer).

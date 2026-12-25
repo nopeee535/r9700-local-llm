@@ -48,6 +48,7 @@ KV in `f16` does not fit even at 1M.
 ## Notes
 
 - Draft depth 3 is the best compromise, see [llama.cpp.md](../llama.cpp.md#drafters-code-is-not-prose).
-- Thinking cannot be switched off completely. The lowest level is `low`.
+- Thinking cannot be switched off completely. The lowest level is `low`. At `xhigh`, 3 of 30 hard tasks needed more than 16,384 tokens, so set the output limit higher.
+- Quality: 29 of 30 hard tasks correct, [level with Mistral 5 Nano](mistral-5-nano.md#quality-compared-with-muse-glimmer).
 - Power-limit measurements with this model: [r9700.md](../r9700.md#power-limit).
 - Strata is faster for code with a single slot, but slow with four, see [strata.md](../strata.md#muse-glimmer-15).
