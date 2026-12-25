@@ -9,8 +9,8 @@
 | Qwen4-35B-A3B | `strata-q4-lite` 0.1.78/0.1.79, own build | Very good. My daily engine from 11 to 22 December 2026 |
 | Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts. [Stable in short tests](#update-23-december-2026-what-stops-the-crash) with a switch or an own build of v0.2.40 |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
-| Muse Glimmer 1.5 | 0.1.90 | Not usable with 2 slots |
-| Mistral 5 Nano 95B | 0.1.88 | 70 / 60 t/s with one slot, twice as fast as llama.cpp. [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
+| Muse Glimmer 1.5 | 0.1.93 (v0.2.41) | Fast with one slot, slow at long context with four. [Numbers](#muse-glimmer-15) |
+| Mistral 5 Nano 95B | 0.1.93 (v0.2.41) | 67 / 71 t/s with `IQ2_S`, vision and up to 512K, one request at a time. [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
 | Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
 
 From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.
@@ -68,7 +68,18 @@ Numbers against llama.cpp are on the [model page](models/qwen4-35b-a3b.md). What
 
 ## Muse Glimmer 1.5
 
-Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together only got 47 t/s, with protocol errors and answers mixed up between requests ([#10851](https://github.com/Niko1221/Strata/issues/10851)). I use llama.cpp for this model. As of 23 December 2026 the issue is still open, after v0.2.39 and v0.2.40.
+Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together only got 47 t/s, with protocol errors and answers mixed up between requests ([#10851](https://github.com/Niko1221/Strata/issues/10851)). The issue was closed on 23 December 2026.
+
+**v0.2.41 (engine 0.1.93), 24 December 2026, 210 W:** the mixed-up answers are gone in my tests (24 of 24 and 5 of 5 correct), and pictures are read on the card (8.0 s, llama.cpp 3.6 s).
+
+| | 4 slots, 1M | 1 slot, 512K |
+|---|---|---|
+| Prompt chunk (`chunk` in the start log) | 256 | 4,096 |
+| Reading 15K | 434 t/s | 1,144 t/s |
+| Code / prose, temperature 0 | 105 / 35 t/s | 136 / 39 t/s |
+| VRAM after start | 31.7 GB | 22.4 GB |
+
+With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 t/s decode (llama.cpp: 798 and 63). With one slot it writes code much faster than llama.cpp. I need several slots, so I stay with llama.cpp.
 
 ## Setup traps
 
@@ -82,7 +93,7 @@ Version 0.1.90 reached 78 t/s for code and 34 for prose. Two requests together o
 
 ## My upstream reports
 
-| Item | Topic | State on 23 December 2026 |
+| Item | Topic | State on 25 December 2026 |
 |---|---|---|
 | [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
 | [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | open |

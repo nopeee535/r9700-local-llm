@@ -10,7 +10,7 @@ export MODELS=~/models
 
 | Script | Pool | Slots | Role |
 |---|---|---|---|
-| `muse-glimmer-1.5-30b.sh` | 1.25M | 4 | daily model since 22 December 2026 |
+| `muse-glimmer-1.5-30b.sh` | 1.22M | 4 | daily model since 22 December 2026 |
 | `qwen4-35b-a3b.sh` | 512K | 2 | tested to the VRAM limit |
 | `qwen3.8-27b.sh` | 288K | 2 | former daily model |
 | `mistral-5-nano.sh` | 128K | 1 | test, larger than the card |

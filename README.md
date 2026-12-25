@@ -2,21 +2,21 @@
 
 Measurements, configs and pitfalls from running local models every day on one **AMD Radeon AI PRO R9700 (32 GB, RDNA4, gfx1201)** under Linux, with [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan) and [Strata](https://github.com/Niko1221/Strata) (HIP).
 
-These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 23 December 2026.
+These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 25 December 2026.
 
 ## Results at a glance
 
-Single-request decode on short prompts, in tokens per second. Card limited to 220 W, Mistral 5 Nano to 210 W. **Rows use different prompts and settings, so read them as an orientation, not a ranking.** The linked pages have the details.
+Single-request decode on short prompts, in tokens per second. Card limited to 220 W, Muse Glimmer and Mistral 5 Nano to 210 W. **Rows use different prompts and settings, so read them as an orientation, not a ranking.** The linked pages have the details.
 
 | Model | Engine | Code / prose | Two or more requests | Largest context tested |
 |---|---|---|---|---|
-| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) (dense) | llama.cpp + DFlash-2 | 73 / 42 | 4 slots: 97 in total | 248K |
+| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) (dense) | llama.cpp + DFlash-2 | 74 / 41 | 4 slots: 84–99 in total | 248K |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | llama.cpp + MTP | 113 / 65 | 2 slots: 161 / 89 in total | 2 × 216K |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 375K (one chat, stock 0.1.75.1) |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | llama.cpp, no drafter | 44 (code) | 2 slots: 70 in total | 455K |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | Strata + DFlash 2 | 95 (code) | 2 slots: 84–87 in total | 400K + 150K |
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata | 70 / 60 | one request only | 59K |
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | llama.cpp | 32 / 27 | – | 8K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata, `IQ2_S`, vision | 67 / 71 | one request only ([own batching test](docs/models/mistral-5-nano.md#batching-an-experiment)) | 468K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE) | llama.cpp, `IQ2_S`, text only | 69 / 86 | – | 8K |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) (dense) | llama.cpp + MTP | about 60 (code) | – | 230K + 58K |
 
 ## What I would tell someone with the same card
