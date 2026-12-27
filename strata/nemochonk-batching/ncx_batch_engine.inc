@@ -1,0 +1,138 @@
+// Derived from Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors.
+// ncx_batch_engine.inc - several conversations in one engine: each slot has its own GDP state and KV address range (memory from ncx::KvPool).
+bool Engine::slots_alloc() {
+    const size_t rb = nc_kv_row_bytes(ATT_HD, kv_type);
+    slotmem.assign((size_t)kv_slots, {});
+    size_t per_ctx = 0, per_pool = 0;
+    for (int s = 0; s < kv_slots; ++s) {
+        SlotMem& m = slotmem[(size_t)s];
+        m.l.resize(L.size());
+        for (size_t i = 0; i < L.size(); ++i) {
+            BLayer& b = m.l[i];
+            if (L[i].mixer == 1) {
+                Gdp& g = L[i].gdp;
+                if (s == 0) { b.q = g.q_conv; b.k = g.k_conv; b.v = g.v_conv; b.s = g.ssm; continue; }
+                b.q = dalloc<bf16>((size_t)DQ * 3, &bytes_state); b.k = dalloc<bf16>((size_t)DK * 3, &bytes_state); b.v = dalloc<bf16>((size_t)DV * 3, &bytes_state);
+                b.s = dalloc<float>((size_t)GDP_HEADS * GDP_V * GDP_QK, &bytes_state);
+            } else if (L[i].mixer == 2) {
+                for (size_t bpt : {rb, rb, (size_t)IDX_HD * 2}) {
+                    ncx::KvPoolBuf x;
+                    if (!x.reserve((size_t)max_ctx, bpt)) { std::fprintf(stderr, "[kvpool] could not reserve the address range\n"); return false; }
+                    if (s == 0) { per_ctx += x.nmax; per_pool += x.chunks((size_t)kv_pool_tokens); }
+                    m.buf.push_back(x);
+                }
+                const size_t n = m.buf.size();
+                b.kc = m.buf[n - 3].base; b.vc = m.buf[n - 2].base; b.ikc = (bf16*)m.buf[n - 1].base;
+            }
+        }
+    }
+    const size_t want = std::max(per_ctx, per_pool);
+    if (!kvpool.init(0, want)) return false;
+    bytes_state += want * ncx::KvPool::CHUNK;
+    slot_cur = -1;
+    slot_bind(0);
+    std::fprintf(stderr, "[kvpool] %d slots up to %d tokens each, shared pool %d tokens = %zu chunks (%.2f GiB)\n", kv_slots, max_ctx, kv_pool_tokens, want,
+                 want * ncx::KvPool::CHUNK / 1073741824.0);
+    return true;
+}
+void Engine::slot_bind(int s) {
+    if (s == slot_cur) return;
+    if (slot_cur >= 0) slotmem[(size_t)slot_cur].pos = pos;
+    slot_cur = s;
+    SlotMem& m = slotmem[(size_t)s];
+    for (size_t i = 0; i < L.size(); ++i) {
+        const BLayer& b = m.l[i];
+        if (L[i].mixer == 1) { L[i].gdp.q_conv = b.q; L[i].gdp.k_conv = b.k; L[i].gdp.v_conv = b.v; L[i].gdp.ssm = b.s; }
+        else if (L[i].mixer == 2) { L[i].dsa.kc = b.kc; L[i].dsa.vc = b.vc; L[i].dsa.ikc = b.ikc; }
+    }
+    pos = m.pos;
+}
+void Engine::slot_zero() {  // clears the bound slot only (reset() would also reset the expert heat)
+    for (auto& l : L) if (l.mixer == 1) {
+        CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 6, st)); CK(cudaMemsetAsync(l.gdp.k_conv, 0, (size_t)DK * 6, st));
+        CK(cudaMemsetAsync(l.gdp.v_conv, 0, (size_t)DV * 6, st)); CK(cudaMemsetAsync(l.gdp.ssm, 0, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, st));
+    }
+    CK(cudaStreamSynchronize(st));
+    pos = 0;
+}
+// the kernels read whole tiles past the last valid row (masked): same margin as kv_ensure
+int Engine::slot_rows(int tokens) const { return std::min(max_ctx, ((tokens + 4095) / 4096) * 4096 + 8192); }
+size_t Engine::slot_missing(int s, int rows) const { size_t n = 0; for (auto& b : slotmem[(size_t)s].buf) n += b.missing((size_t)rows); return n; }
+bool Engine::slot_grow(int s, int rows) {
+    SlotMem& m = slotmem[(size_t)s];
+    if (rows <= m.rows) return true;
+    if (slot_missing(s, rows) > kvpool.free_.size()) return false;
+    for (auto& b : m.buf) if (!b.grow(kvpool, (size_t)rows)) { std::fprintf(stderr, "[kvpool] mapping failed\n"); std::exit(5); }
+    m.rows = rows;
+    return true;
+}
+void Engine::slot_shrink(int s, int rows) {
+    SlotMem& m = slotmem[(size_t)s];
+    if (rows >= m.rows) return;
+    CK(cudaDeviceSynchronize());
+    for (auto& b : m.buf) b.shrink(kvpool, (size_t)rows);
+    m.rows = rows;
+}
+// copy inside the KV range, split at chunk borders (one call must not span two mapped chunks)
+void Engine::kv_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
+    if (kv_slots <= 1) { CK(cudaMemcpyAsync(dst, src, n, kind, st)); return; }
+    for (size_t o = 0; o < n; o += ncx::KvPool::CHUNK)
+        CK(cudaMemcpyAsync((uint8_t*)dst + o, (const uint8_t*)src + o, std::min(ncx::KvPool::CHUNK, n - o), kind, st));
+}
+void Engine::slot_fork_kv(int from, int to, int rows) {
+    const size_t rb = nc_kv_row_bytes(ATT_HD, kv_type);
+    for (size_t i = 0; i < L.size(); ++i) if (L[i].mixer == 2) {
+        const BLayer &a = slotmem[(size_t)from].l[i], &b = slotmem[(size_t)to].l[i];
+        kv_copy(b.kc, a.kc, (size_t)rows * rb, cudaMemcpyDeviceToDevice);
+        kv_copy(b.vc, a.vc, (size_t)rows * rb, cudaMemcpyDeviceToDevice);
+        kv_copy(b.ikc, a.ikc, (size_t)rows * IDX_HD * 2, cudaMemcpyDeviceToDevice);
+    }
+    CK(cudaStreamSynchronize(st));
+}
+// one step with T rows from T conversations: projections and experts together, state/KV per conversation
+void Engine::forward_batch(const int* ids, const int* slots, int T) {
+    slotmem[(size_t)slot_cur].pos = pos;
+    brow.assign(slots, slots + T);
+    bn = T;
+    forward(ids, T);
+    bn = 0;
+    for (int r = 0; r < T; ++r) ++slotmem[(size_t)slots[r]].pos;
+    pos = slotmem[(size_t)slot_cur].pos;
+}
+void Engine::run_dsa_batch(size_t li, int T) {
+    Dsa& d = L[li].dsa;
+    qlin(d.wq, d_normed, T, d_dsa_q);
+    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+    bool any = false;
+    for (int r = 0; r < T; ++r) any = any || slotmem[(size_t)brow[(size_t)r]].pos + 1 > DSA_TOPK;
+    if (any) {
+        bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
+        nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
+        bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
+    }
+    const int smv = nc_device_sm_version(0);
+    for (int r = 0; r < T; ++r) {
+        const size_t R0 = (size_t)r;
+        const SlotMem& m = slotmem[(size_t)brow[R0]];
+        const BLayer& b = m.l[li];
+        const int p0 = m.pos;
+        nc_kv_cache_append(d_dsa_k + R0 * ATT_HD, d_dsa_v + R0 * ATT_HD, b.kc, b.vc, p0, 1, ATT_HD, st, kv_type);
+        nc_idx_k_cache_append(d_idx_kn + R0 * IDX_HD, b.ikc, p0, 1, IDX_HD, st);
+        const int32_t* sparse = nullptr;
+        if (p0 + 1 > DSA_TOPK) {
+            int32_t* tk = d_idx_topk + R0 * DSA_TOPK;
+            const bf16* iq = d_idx_q + R0 * IDX_HEADS * IDX_HD;
+            const bf16* iw = d_idx_w + R0 * IDX_HEADS;
+            if (!ncx::launch_dsa_indexer_scores_fast(iq, iw, b.ikc, d_idx_scores, p0, 1, IDX_HEADS, IDX_HD, smv, st))
+                nc_dsa_indexer_topk(iq, iw, b.ikc, d_idx_scores, tk, p0, 1, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch, smv >= 80, true);
+            if (!ncx::launch_topk_par(d_idx_scores, p0 + 1, tk, p0, 1, DSA_TOPK, d_idx_topk_scratch, idx_topk_scratch_words, st))
+                ncx::launch_topk_det_fast(d_idx_scores, p0 + 1, tk, p0, 1, DSA_TOPK, st);
+            sparse = tk;
+        }
+        nc_mqa_attention(d_dsa_q + R0 * ATT_HEADS * ATT_HD, b.kc, b.vc, sparse, DSA_TOPK, d_dsa_o + R0 * ATT_HEADS * ATT_HD, d_split_o, d_split_ml, p0, 1,
+                         ATT_HEADS, ATT_HD, st, nullptr, kv_type, smv >= 80);
+    }
+}

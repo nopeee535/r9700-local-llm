@@ -10,7 +10,7 @@
 | Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts. [Stable in short tests](#update-23-december-2026-what-stops-the-crash) with a switch or an own build of v0.2.40 |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
 | Muse Glimmer 1.5 | 0.1.93 (v0.2.41) | Fast with one slot, slow at long context with four. [Numbers](#muse-glimmer-15) |
-| Mistral 5 Nano 95B | 0.1.94 (v0.2.42) | About 80 / 73 t/s at temperature 0 with `IQ2_S`, vision and 512K, one request at a time. [Needs a switch on a slow PCIe link](models/mistral-5-nano.md#update-25-december-2026-strata-v0242). [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
+| Mistral 5 Nano 95B | 0.1.96 (v0.2.44) | My daily engine since 27 December 2026. 85–87 t/s with one request, up to 191 in total with four through [my batching patch](../strata/nemochonk-batching/README.md). [Needs a switch on a slow PCIe link](models/mistral-5-nano.md#update-25-december-2026-strata-v0242). [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
 | Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
 
 From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.
@@ -89,11 +89,12 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 - `/slots` reported `is_processing` incorrectly in the versions I used. `/metrics` has the real state under `live.slots`.
 - `id_slot` is ignored in stock `strata-q4-lite`; Strata picks a slot by prefix.
 - After a watchdog abort, `/health` shows `loaded: false` until the next request restarts the engine. That is intended.
+- **Build with the ROCm version of the official package** (7.14.1 for 0.1.96). ROCm 7.10 gave garbage from unpatched source.
 - To test an own engine build, point `STRATA_COMPONENTS_DIR` to a separate folder instead of changing the installed one.
 
 ## My upstream reports
 
-| Item | Topic | State on 25 December 2026 |
+| Item | Topic | State on 27 December 2026 |
 |---|---|---|
 | [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
 | [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | open |
@@ -101,4 +102,6 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 | [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | open |
 | [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | open |
 
-My daily build contained changes from other contributors' pull requests as well as my own, so I do not publish it as a patch here.
+My Qwen4 build contained changes from other contributors' pull requests as well as my own, so I do not publish it. The [batching patch for Mistral 5 Nano](../strata/nemochonk-batching/README.md) is my own work on top of Strata.
+
+Worth watching on this card: [#11448](https://github.com/Niko1221/Strata/pull/11448) fixes unwritten block scores on the R9700, probably the cause of the [Qwen4 crash](#main-engine-on-linux-stalls-and-crashes). Another user with two R9700 [saw 0 instead of 5 faults](https://github.com/Niko1221/Strata/issues/11475) in 12 prompts. I have not tested it.

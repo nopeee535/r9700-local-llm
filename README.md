@@ -2,7 +2,7 @@
 
 Measurements, configs and pitfalls from running local models every day on one **AMD Radeon AI PRO R9700 (32 GB, RDNA4, gfx1201)** under Linux, with [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan) and [Strata](https://github.com/Niko1221/Strata) (HIP).
 
-These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 25 December 2026.
+These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 27 December 2026.
 
 ## Results at a glance
 
@@ -15,7 +15,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 375K (one chat, stock 0.1.75.1) |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | llama.cpp, no drafter | 44 (code) | 2 slots: 70 in total | 455K |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | Strata + DFlash 2 | 95 (code) | 2 slots: 84–87 in total | 400K + 150K |
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.42, `IQ2_S`, vision, 512K | 80 / 73 at temperature 0, 49 / 47 at 0.7 | one request only ([own batching test](docs/models/mistral-5-nano.md#batching-an-experiment)) | 468K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.44, `IQ2_S`, vision, 512K | 85–87 for both | 4 slots with [my patch](strata/nemochonk-batching/README.md): 144–191 in total | 468K |
 | [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE) | llama.cpp, `IQ2_S`, text only | 69 / 86 | – | 8K |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) (dense) | llama.cpp + MTP | about 60 (code) | – | 230K + 58K |
 
@@ -29,6 +29,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 6. **Prefix cache beats raw speed for agents.** One engine decoded 21 % faster and still took 35 % longer for an agent task, because it kept re-reading the conversation. [The run](docs/models/qwen4-35b-a3b.md#agent-run-why-the-cache-matters)
 7. **Limit the RAM of an engine yourself when it runs in a container.** Strata planned with the container's 32 GB and ran the whole host out of memory. [What helped](docs/models/mistral-5-nano.md#read-this-before-you-start-strata)
 8. **On a slow PCIe link, let the CPU compute the experts that do not fit.** Strata only does this by itself with 8 cores or more. [The switch and the numbers](docs/models/mistral-5-nano.md#update-25-december-2026-strata-v0242)
+9. **Build Strata with the ROCm version of the official package.** An older one compiled without errors and produced garbage. [Details](docs/models/mistral-5-nano.md#batching-my-daily-setup)
 
 ## Contents
 
@@ -43,6 +44,7 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 | [run/](run/) | llama-server start scripts |
 | [bench/](bench/) | Small benchmark scripts without dependencies |
 | [host/](host/) | Power-limit service, udev rule and LXC example |
+| [strata/nemochonk-batching/](strata/nemochonk-batching/) | Patch: several requests at once for Mistral 5 Nano in Strata on AMD |
 | [repro/](repro/) | Standalone reproducer for the `hipMemUnmap` problem |
 
 ## Test machine
@@ -51,10 +53,10 @@ Single-request decode on short prompts, in tokens per second. Card limited to 22
 |---|---|
 | GPU | Radeon AI PRO R9700, 32 GB (32,624 MiB usable), PCI ID `1002:7551` |
 | Host | Minisforum MS-01, i9-12900H, GPU connected through OCuLink, Resizable BAR on |
-| Virtualisation | Proxmox VE, unprivileged Debian 13 container with 4 cores. RAM grew from 16 to 32 GB during the tests |
+| Virtualisation | Proxmox VE, unprivileged Debian 13 container with 4 cores, since 27 December 2026 the 6 performance cores. RAM grew from 16 to 32 GB during the tests |
 | Kernel / Mesa | Linux 7.3.8 since 11 December 2026 (7.0.x before), Mesa 26.1.6 from trixie-backports |
 | Power limit | 220 W for all results unless stated otherwise, 210 W since the evening of 22 December 2026 |
 
 ## License
 
-Everything in this repository is [MIT](LICENSE) licensed: text, tables, configs and code. Models, llama.cpp and Strata have their own licenses and are not included.
+Everything in this repository is [MIT](LICENSE) licensed: text, tables, configs and code. Models, llama.cpp and Strata have their own licenses and are not included, except for the Strata excerpts in [strata/nemochonk-batching/](strata/nemochonk-batching/README.md#license).

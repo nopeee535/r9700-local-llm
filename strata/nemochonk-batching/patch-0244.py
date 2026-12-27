@@ -1,0 +1,164 @@
+"""Adds batching to strata-nemochonk 0.1.96 (Strata v0.2.44): patch-0244.py <Strata source folder>. Stops if a place does not match exactly.
+Contains excerpts from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors."""
+import shutil, sys
+from pathlib import Path
+me = Path(__file__).resolve().parent; d = Path(sys.argv[1]) / "engine/src/nemochonk/ncx"
+for f in ("ncx_kvpool.hpp", "ncx_batch_engine.inc", "ncx_serve_batch.inc"): shutil.copy(me / f, d / f)
+def patch(name, reps):
+    p = name if isinstance(name, Path) else d / name; s = p.read_text()
+    for a, b, *n in reps:
+        n = n[0] if n else 1
+        assert s.count(a) == n, (name, s.count(a), a[:90])
+        s = s.replace(a, b)
+    p.write_text(s)
+patch("ncx_main.cu", [
+ ('#include "ncx_elastic_hip.hpp"\n', '#include "ncx_elastic_hip.hpp"\n#include "ncx_kvpool.hpp"\n'),
+ ("    int pos = 0;\n", """    int pos = 0;
+    // several conversations (--parallel N), see ncx_batch_engine.inc
+    struct BLayer { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* s = nullptr; void *kc = nullptr, *vc = nullptr; bf16* ikc = nullptr; };
+    struct SlotMem { std::vector<BLayer> l; std::vector<ncx::KvPoolBuf> buf; int pos = 0, rows = 0; };
+    int kv_slots = 1, kv_pool_tokens = 0, slot_cur = -1, bn = 0;
+    std::vector<SlotMem> slotmem;
+    std::vector<int> brow;
+    ncx::KvPool kvpool;
+    bool slots_alloc();
+    void slot_bind(int s);
+    void slot_zero();
+    int slot_rows(int tokens) const;
+    size_t slot_missing(int s, int rows) const;
+    bool slot_grow(int s, int rows);
+    void slot_shrink(int s, int rows);
+    void kv_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind);
+    void slot_fork_kv(int from, int to, int rows);
+    void forward_batch(const int* ids, const int* slots, int T);
+    void run_dsa_batch(size_t li, int T);
+"""),
+ ("        if (!elastic_plan) state += kv_full_bytes;", """        if (kv_slots > 1) state += kv_full_bytes / max_ctx * std::max(max_ctx, kv_pool_tokens) +
+                                   (kv_slots - 1) * (double)ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+        else if (!elastic_plan) state += kv_full_bytes;"""),
+ ("elastic_kv = allow_vmm_probe && ncx::ElasticBuf::supported(0);", "elastic_kv = kv_slots <= 1 && allow_vmm_probe && ncx::ElasticBuf::supported(0);"),
+ ("                if (kv_elastic) {\n                    d.kc = kv_arena.add(kv_rb);", "                if (kv_slots > 1) {  // slots_alloc()\n                } else if (kv_elastic) {\n                    d.kc = kv_arena.add(kv_rb);"),
+ ("    pack.release_sec1();\n    double t1 = now_s();", "    if (kv_slots > 1 && !slots_alloc()) return false;\n    pack.release_sec1();\n    double t1 = now_s();"),
+ ("void Engine::run_gdp(Layer& l, int T, bool skip_wo) {", '#include "ncx_batch_engine.inc"\nvoid Engine::run_gdp(Layer& l, int T, bool skip_wo) {'),
+ ("    const bool rec_commit = record_hist && T <= HIST_SLOTS", """    if (bn) {
+        const size_t li = (size_t)(&l - L.data());
+        run_in(d_gdp_fused);
+        for (int r = 0; r < T; ++r) {
+            const BLayer& b = slotmem[(size_t)brow[(size_t)r]].l[li];
+            ncx::launch_gdp_fused(d_gdp_fused + (size_t)r * GDP_FUSED, 1, b.q, g.conv_w, b.k, g.conv_w + (size_t)DQ * 4, b.v, g.conv_w + (size_t)(DQ + DK) * 4,
+                                  g.A_log, g.dt_bias, b.s, g.o_norm, d_gdp_onorm + (size_t)r * DG, GDP_HEADS, -1e30f, EPS, nullptr, nullptr, nullptr, nullptr, st);
+        }
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
+    const bool rec_commit = record_hist && T <= HIST_SLOTS"""),
+ ("        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)", "        else if (bn) run_dsa_batch((size_t)(&l - L.data()), T);\n        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)"),
+ ("    pos += T;\n    if (tl_on", "    if (!bn) pos += T;\n    if (tl_on"),
+ ('#include "ncx_serve.inc"\n', '#include "ncx_serve.inc"\n#include "ncx_serve_batch.inc"\n'),
+ ('        else if (a == "--tmax")', '        else if (a == "--parallel" || a == "--slots" || a == "--batch") par_arg = std::atoi(nx().c_str());\n        else if (a == "--kv-pool-tokens") pool_tok_arg = std::atoi(nx().c_str());\n        else if (a == "--tmax")'),
+ ("    bool tmax_arg_set = false;\n", "    bool tmax_arg_set = false;\n    int par_arg = 1, pool_tok_arg = 0;\n"),
+ ("    Engine e;\n    if (kv_arg_set) {", """    Engine e;
+    if (cmd == "serve" && par_arg > 1) {
+        e.kv_slots = std::min(par_arg, 8);
+        e.kv_pool_tokens = pool_tok_arg > 0 ? pool_tok_arg : ctx;
+        e.use_graph = false;  // recorded graphs keep the pointers of one slot
+        spec_arg = 0;
+        if (!dmtp_path.empty()) { std::fprintf(stderr, "[batch] --parallel runs without a drafter: --dmtp5 is not loaded\\n"); dmtp_path.clear(); }
+    }
+    if (kv_arg_set) {"""),
+ ("        return run_serve_ncx(e, tmax, prefix_cache_arg != 0,", """        if (e.kv_slots > 1) return run_serve_ncx_batch(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+                                                       conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0,"""),
+])
+# Parking: split copies at chunk borders; on restore clear only the slot, not the whole engine
+patch("ncx_serve.inc", [
+ ("CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));", "e.kv_copy(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost);"),
+ ("CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));", "e.kv_copy(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost);"),
+ ("CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));", "e.kv_copy(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost);"),
+ ("CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));", "e.kv_copy(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice);"),
+ ("CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));", "e.kv_copy(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice);"),
+ ("CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));", "e.kv_copy(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice);"),
+ ("    const int pc = (int)ck.toks.size();\n    e.reset();", "    const int pc = (int)ck.toks.size();\n    if (e.kv_slots > 1) e.slot_zero(); else e.reset();"),
+])
+print("ok")
+# Server: a request's `id_slot` is honoured, POST /slots/N?action=erase clears an idle slot, /slots/rN?action=erase drops a parked conversation.
+patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
+ ("                else:\n                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))",
+  """                elif self._named_slots():
+                    solo = False                        # every request in its slot: this engine is as fast there when alone
+                else:
+                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))"""),
+ ("        has_muse_images = bool(getattr(self, \"muse_engine\", False) and (sampling or {}).get(\"strata_hy4_images\"))\n        keys0",
+  """        want = self._wanted_slot(sampling)               # the slot the request names (id_slot), None: the server's choice
+        has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        keys0"""),
+ ("slot = self.pick_slot(prompt, patience_until=patience)", "slot = self.pick_slot(prompt, patience_until=patience, want=want)"),
+ ("if self.pick_slot(prompt, patience_until=patience) is None:", "if self.pick_slot(prompt, patience_until=patience, want=want) is None:", 2),
+ ("    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:", """    def _named_slots(self) -> bool:
+        \"\"\"strata-nemochonk with --parallel N (batch-0244): BGEN runs in the slot it names, BDROP clears one.\"\"\"
+        return getattr(self, "nemochonk_engine", False) is True and self.batch > 1
+
+    def _wanted_slot(self, sampling) -> int | None:
+        want = (sampling or {}).get("id_slot")
+        if not self._named_slots() or isinstance(want, bool) or not isinstance(want, int):
+            return None
+        return want if 0 <= want < self.batch else None
+
+    def _pick_wanted(self, prompt: list[int], want: int) -> int | None:
+        \"\"\"The slot a request names, None (wait) while it is busy - never another one, whose conversation the caller wants kept.  One exception: a
+        free slot that holds exactly the start of this prompt while the named one does not (the caller's books are behind, e.g. after its restart).\"\"\"
+        def own(b):
+            h = self.slot_held[b]
+            return bool(h) and len(h) < len(prompt) and prompt[:len(h)] == h
+        if not own(want) or self.slot_busy[want]:
+            best = max((b for b in range(self.batch) if not self.slot_busy[b] and own(b)), key=lambda b: len(self.slot_held[b]), default=None)
+            if best is not None:
+                return best
+        return None if self.slot_busy[want] else want
+
+    def slot_erase(self, slot: int) -> bool:
+        \"\"\"Clear an idle slot (the engine keeps its conversation in RAM while there is room).  False: it is busy.\"\"\"
+        with self.slot_cv:
+            if self.slot_busy[slot]:
+                return False
+            self._send(f"BDROP {slot}")
+            self.slot_held[slot], self.slot_prompt[slot] = [], []
+        return True
+
+    def parked_drop(self, cid: int) -> None:
+        \"\"\"Forget one conversation the engine keeps in RAM (its id in /metrics conversation_cache.entries).\"\"\"
+        with self.slot_cv:
+            self._send(f"BFORGET {cid}")
+
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, want: int | None = None) -> int | None:"""),
+ ("split=getattr(self, \"split_engine\", False))   # (the hold's key goes on per leg: leg_keys below)", """split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        owner = (sampling or {}).get("cache_owner")     # "<name>:<rank>:<hold s>:<keep s>": how long the engine keeps this conversation in RAM, and for whom
+        if self._named_slots() and isinstance(owner, str) and re.fullmatch(r"[\\w.~-]{1,90}:\\d:\\d{1,6}:\\d{1,6}", owner, re.ASCII):
+            keys0 += f" owner={owner}\""""),
+ ("    NCX_RESTORE = re.compile(", """    NCX_LIST = re.compile(r"\\[ncx\\] conv-cache: list n=(\\d+) bytes=(\\d+) parks=(\\d+) restores=(\\d+) evictions=(\\d+) expired=(\\d+) \\|(.*)")
+    NCX_RESTORE = re.compile("""),
+ ("        m = self.NCX_ON.search(line)\n", """        m = self.NCX_LIST.search(line)
+        if m:                                           # batch-0244: the whole state in one line
+            st["parked"], st["bytes"], st["parks"], st["restores"], st["evictions"], st["expired"] = (int(x) for x in m.groups()[:6])
+            names = ("id", "owner", "prio", "tokens", "mib", "last", "hold_s", "keep_s")
+            st["entries"] = [{k: v if k == "owner" else int(v) for k, v in zip(names, e.split(","))} for e in m.group(7).split()]
+            return
+        m = self.NCX_ON.search(line)
+"""),
+ ("        free = [b for b in self.slot_order if not self.slot_busy[b]]\n        if not free:\n            return None\n        gs =",
+  "        if want is not None:\n            return self._pick_wanted(prompt, want)\n        free = [b for b in self.slot_order if not self.slot_busy[b]]\n        if not free:\n            return None\n        gs ="),
+ ("        if not self.slot_save_path or not hasattr(self.engine, \"session_file\"):\n            return error(501, \"slot save/restore is disabled",
+  """        if action == "erase" and callable(getattr(self.engine, "_named_slots", None)) and self.engine._named_slots():
+            if re.fullmatch(r"r[0-9]{1,9}", slot):      # a conversation in RAM
+                if self.loaded():
+                    self.engine.parked_drop(int(slot[1:]))
+                return 200, {"id_slot": slot, "n_erased": 0}
+            if not slot.isdigit() or int(slot) >= self.engine.batch:
+                return error(400, "no such slot")
+            if self.loaded() and not self.engine.slot_erase(int(slot)):
+                return error(409, "the slot is busy")
+            return 200, {"id_slot": int(slot), "n_erased": 0}
+        if not self.slot_save_path or not hasattr(self.engine, "session_file"):
+            return error(501, "slot save/restore is disabled"""),
+])

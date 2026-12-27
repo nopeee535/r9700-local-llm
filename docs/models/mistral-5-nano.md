@@ -1,8 +1,29 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B)
 
-Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **Tested from 22 to 25 December 2026, not in daily use.**
+Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup).
 
-**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but it handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
+**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
+
+## Batching: my daily setup
+
+27 December 2026. Strata v0.2.44 (engine 0.1.96) with [this patch](../../strata/nemochonk-batching/README.md), `IQ2_S`, KV `q8_0`, vision on the card, 210 W, 4 slots of up to 512K each. The container has 6 performance cores, `NCX_CPU_EXPERTS=6`. Total t/s for short prompts, range over several runs:
+
+| Shared context pool, `--ram-gib` | 1 | 2 | 3 | 4 requests |
+|---|---|---|---|---|
+| 512K, 8 | 85 | 135–141 | 175–179 | 197–206 |
+| **768K, 9.5 (my setup)** | 84 | 127–136 | 162–167 | 144–191 |
+| 768K, 8 | 47–85 | 71–80 | 85–95 | 86–90 |
+| 1M, 10.5 | 71–82 | 102–114 | 117–122 | 102–114 |
+
+- **Experts must fit into VRAM plus `--ram-gib`.** For this file the sum has to be above 27.9 GiB, better 1 GiB more. Below that, the engine reads missing experts from disk and the speed halves (third row).
+- **Six chats of 27K tokens on four slots** needed no re-reading: 12 of 12 follow-up questions came from the cache. The two that do not fit wait in RAM and return in about 40 ms.
+- **Load test through my gateway:** 5.5 minutes, 7 sessions, 91 correct answers including 11 pictures, 34 cancelled on purpose, none wrong. Three low-priority requests hit the 5-minute queue limit of the test.
+- **Reading next to a writing chat:** 544 instead of 1,570 t/s. The other chat keeps about 40 t/s, with pauses of up to 1.9 s.
+- **The official engine with one slot** got 85–87 t/s for code and prose, at temperature 0 and 0.7, and read prompts at 1,800–1,900 t/s. That is clearly faster than v0.2.42. The drafter gave 97–108 for code, but 63–69 for prose at temperature 0.7.
+- **RAM:** 9.8 GiB are fixed for the experts that are not on the card. The rest grew from 2.4 to 4.8 GiB within half an hour of tests. With the hold and keep times in the patch it shrinks again after conversations expire.
+- My host has only about 7 GiB of RAM left while this runs, so I cannot start another large VM next to it.
+
+**Compiler trap:** a build with ROCm 7.10 produced garbage even from the unpatched v0.2.44 source. With ROCm 7.14.1, which the official package uses, everything is fine. Read the text after your own build. Two runs with identical tokens prove nothing if both are garbage.
 
 ## Update 25 December 2026: Strata v0.2.42
 
@@ -23,7 +44,7 @@ The official engine without the switch gave 35–40 t/s for code, 25–31 for pr
 - The DMTP-5 drafter now loads on Linux. It helped in some runs and hurt in others, so I leave it off.
 - With a reserve of 1800, prompts of 90K and 226K were read at 1,098 and 843 t/s, and the code word was found.
 
-**Do not use the open pull request [#11653](https://github.com/Niko1221/Strata/pull/11653) as it is on this card.** It speeds up reading on RDNA4. In my own build (ROCm 7.10) the full patch produced garbage from 554 tokens on. Without its change to `ncx_hip_dpp.cuh`, the rest worked and raised reading at 32.7K from 989 to 1,308 t/s, with correct code words up to 226K. The tokens differ slightly from an unpatched build.
+**Correction, 27 December: my warning about pull request [#11653](https://github.com/Niko1221/Strata/pull/11653) was probably wrong.** It speeds up reading on RDNA4. In my own build with ROCm 7.10 the full patch produced garbage from 554 tokens on, but that compiler also breaks the unpatched v0.2.44 source ([see above](#batching-my-daily-setup)). I have not repeated the test with ROCm 7.14.1. Without its change to `ncx_hip_dpp.cuh`, the rest worked and raised reading at 32.7K from 989 to 1,308 t/s, with correct code words up to 226K. The tokens differ slightly from an unpatched build.
 
 ## Quality compared with Muse Glimmer
 
@@ -77,7 +98,7 @@ Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden 
 
 ### Batching: an experiment
 
-Strata runs one request at a time with this model, and `--parallel` has no effect. A request for batching was [closed as not planned](https://github.com/Niko1221/Strata/issues/10599). I wanted to know what it would bring, so I built a test command into a separate copy of the engine. **It is a measurement, not a usable server.**
+**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.44 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has a [draft for NVIDIA](https://github.com/Niko1221/Strata/pull/11742).
 
 Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
 
@@ -158,8 +179,10 @@ MemoryMax=14G
 MemorySwapMax=0
 ```
 
-With these limits the container used 12–14 GB. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
+With these limits the container used 12–14 GB. With batching and the larger pool I use `--ram-gib 9.5` and `MemoryMax=16G`. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
 
-## Why I stay with Muse Glimmer
+## Why I switched from Muse Glimmer
 
-[Muse Glimmer 1.5](muse-glimmer-1.5-30b.md) serves four requests at once, fits completely on the card and leaves the RAM to other services. On quality the two were [level in my test](#quality-compared-with-muse-glimmer).
+Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 144–191 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
+
+The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs 14–15 GiB of system RAM. Text-to-speech no longer fits on the card next to it. Muse Glimmer remains my way back.

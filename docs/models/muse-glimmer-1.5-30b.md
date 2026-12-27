@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-Dense, 52 layers: 13 with full context, 39 with a 2,048-token sliding window. The KV cache is therefore small, and the model supports 1M context natively. **My daily model since 22 December 2026.**
+Dense, 52 layers: 13 with full context, 39 with a 2,048-token sliding window. The KV cache is therefore small, and the model supports 1M context natively. **My daily model from 22 to 26 December 2026**, replaced by [Mistral 5 Nano](mistral-5-nano.md#why-i-switched-from-muse-glimmer).
 
 - **Engine:** llama.cpp b13700, Vulkan, since 24 December 2026 (b13633 before)
 - **Files:** `UD-Q4_K_XL`, DFlash-2 drafter `Q4_K` (file of 23 December 2026), vision projector `Q8_0`

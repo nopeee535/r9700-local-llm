@@ -1,0 +1,45 @@
+# Batching for Mistral 5 Nano in Strata (AMD, HIP)
+
+A patch for `strata-nemochonk` 0.1.96 (Strata v0.2.44) that serves up to 8 conversations at once. In daily use on one R9700 with 4 slots since 27 December 2026. **Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#batching-my-daily-setup).
+
+Upstream is working on batching for NVIDIA in [PR #11742](https://github.com/Niko1221/Strata/pull/11742) (draft). Use that once it covers your card.
+
+## What it adds
+
+| Part | What it does |
+|---|---|
+| `--parallel N` | Up to 8 slots. Each decode step computes one token per active conversation. No drafter |
+| `--kv-pool-tokens M` | One context pool for all slots, handed out in 2 MiB chunks. Each slot can grow to `--ctx` |
+| `id_slot` in the request | The request runs in this slot and replaces only that conversation |
+| `POST /slots/N?action=erase` | Clears an idle slot. Its conversation moves to host RAM |
+| `cache_owner` in the request | `<name>:<rank>:<hold s>:<keep s>` for the RAM cache. While the hold time runs, only an equal or higher rank (1 = highest) can evict it. After the keep time the memory is freed |
+| `/metrics` → `conversation_cache.entries` | Lists the conversations in RAM. `POST /slots/rID?action=erase` drops one |
+
+Pictures work in any slot. While one conversation reads a long prompt, the others keep writing (`NCX_BATCH_SHARE`, `NCX_BATCH_CHUNK`).
+
+## Build
+
+```bash
+git clone --branch v0.2.44 --depth 1 https://github.com/Niko1221/Strata.git
+python3 patch-0244.py Strata
+HP=/opt/rocm-7.14.1
+cmake -G Ninja -S Strata/engine/src/nemochonk/hip -B build -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH=gfx1201 \
+  -DCMAKE_C_COMPILER=$HP/llvm/bin/clang -DCMAKE_CXX_COMPILER=$HP/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=$HP/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=$HP "-DCMAKE_PREFIX_PATH=$HP;$HP/lib/rocm_sysdeps" \
+  "-DCMAKE_HIP_FLAGS=--rocm-path=$HP --rocm-device-lib-path=$HP/lib/llvm/amdgcn/bitcode"
+cmake --build build --target ncx
+```
+
+**Use ROCm 7.14.1, like the official package.** With ROCm 7.10 even the unpatched source produced garbage here.
+
+Then run it with the patched `terminal/serve/server.py` and add `--parallel 4 --kv-pool-tokens 786432 --spec 0` to `args` and `user_args` of the run config. Read [the RAM limits](../../docs/models/mistral-5-nano.md#read-this-before-you-start-strata) first.
+
+## Limits
+
+- Only built and tested for gfx1201 on Linux 7.3.8 with one card. The shared pool needs HIP. Older kernels have a [memory mapping problem](../../docs/r9700.md#stale-gpu-translations-before-linux-738).
+- Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. With CPU experts, output differs between runs anyway, so I could only check that answers are correct.
+- Requests with `logit_bias`, `logprobs` or penalties are refused by the server for this model.
+
+## License
+
+Derived from [Strata](https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors. My changes are MIT as well. Written with AI assistance.
