@@ -29,7 +29,7 @@ Speed at depth (llama.cpp with the earlier MTP setting, Strata 0.1.75.1, 5–6 D
 
 `UD-IQ4_XS`, pool 512K, KV `q8_0`, MTP, vision, `-ub 256`:
 
-- 29.6 GiB VRAM idle.
+- 28.9 GiB VRAM idle (29,606 MiB).
 - Peak 32,169 of 32,624 MiB with 2 × 216K at the same time. Both hidden values were found, and nothing was evicted.
 - `UD-Q4_K_XL` does not fit at 2 × 256K. With 2–4 GiB in system RAM, reading fell to 135 t/s. `--n-cpu-moe 6` made it fit, but at 330–400 t/s reading and 29–53 t/s decode.
 

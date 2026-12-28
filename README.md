@@ -21,6 +21,27 @@ Newest first. **Available context** is what I configured: the limit per request,
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) (MoE) | llama.cpp, no drafter | 30 Nov | 44 (code) | 2 slots: 70 in total | 512K each, 576K shared | 455K |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) (dense) | llama.cpp + MTP | Oct | about 60 (code) | – | 256K each, 288K shared | 230K + 58K |
 
+### Memory per setup
+
+Same setups and context sizes as above. The card has 31.9 GiB.
+
+| Setup | VRAM after start | Highest VRAM seen | System RAM |
+|---|---|---|---|
+| Mistral 5 Nano, Strata | 30.1 GiB | 31.6 GiB (pictures and speech) | **12.1 GiB** after start, 13.8 GiB after half an hour of use |
+| Mistral 5 Nano, llama.cpp, text only | 31.4 GiB | 31.5 GiB (29K prompt) | 0.4–0.6 GiB |
+| Muse Glimmer 1.5, llama.cpp | 28.3 GiB | 28.4 GiB (29K prompt) | 1.8–2.1 GiB |
+| Qwen4-35B-A3B, Strata | 28.2 GiB | 31.8 GiB (picture, stock 0.1.75.1) | **10.9 GiB**, plus a 20.3 GiB table read through the file cache |
+| Qwen4-35B-A3B, llama.cpp | 28.9 GiB | 31.4 GiB (2 × 216K) | 0.5–1.1 GiB, plus an 11.5 GB table read through the file cache |
+| Inkling 2 Mini, Strata | 19.1 GiB, grows with the context | 31.6 GiB (400K + 150K) | 0.4 GB |
+| Inkling 2 Mini, llama.cpp | 28.4 GiB | 31.6 GiB (428K + 56K) | not measured |
+| Qwen3.8-27B, llama.cpp | about 29.5 GiB | 31.7 GiB (230K + 58K) | not measured |
+
+- **System RAM** is what the engine really holds, including RAM that the GPU driver uses for it (GTT). A range means after start, then after two prompts of 29K–41K tokens. The first five rows were measured on 28 December 2026, except for the highest VRAM of Mistral with Strata and of both Qwen4 rows, which come from earlier tests.
+- **The file cache is not included.** llama.cpp maps the model file, so tools can show 15 GiB or more. Linux frees that when another program needs it.
+- **llama.cpp needs almost no RAM when the model fits on the card.** It grows with prompt caches and checkpoints. I cap the cache with `--cache-ram 3072`; [checkpoints need their own limit](docs/llama.cpp.md#checkpoints-and-hybrid-models).
+- **Mistral 5 Nano in Strata** keeps the experts that do not fit on the card in RAM. [Set the limits](docs/models/mistral-5-nano.md#read-this-before-you-start-strata) before you start it.
+- **Qwen4 in Strata** holds 10.3 GiB of shared memory, although its log says that all experts are on the card. I have not found out what it is used for.
+
 ## What I would tell someone with the same card
 
 1. **Lower the power limit.** 300 W instead of 220 W costs 36 % more power for 5 % more speed with one request. The card accepts 210–300 W. [Numbers](docs/r9700.md#power-limit)

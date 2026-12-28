@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B UD-IQ4_XS, built-in MTP head, vision. 2 slots, 512K shared. About 29.6 GiB VRAM idle, 31.4 GiB at the peak.
+# Qwen4-35B-A3B UD-IQ4_XS, built-in MTP head, vision. 2 slots, 512K shared. About 28.9 GiB VRAM idle, 31.4 GiB at the peak.
 # The n-gram table (shard 2, 11.5 GB) stays in system RAM.
 . "$(dirname "$(readlink -f "$0")")/common.sh"
 start_server \

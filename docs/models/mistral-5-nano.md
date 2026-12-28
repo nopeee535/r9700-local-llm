@@ -74,10 +74,10 @@ The tasks: a cron parser, a calculator without `eval`, a TTL cache, applying a u
 | Code / prose, t/s | 69 / **86** | 67 / 85 | 67 / 72 |
 | Reading 8K, t/s | 1,347 | 956 | 1,210 |
 | Test picture | – | 11.3 s | 4.2 s |
-| VRAM | 32.2 GB | full, 1.7 GB moved to system RAM | 31.0 GB |
+| VRAM | 31.5 GiB | full, 1.7 GB moved to system RAM | 30.3 GiB |
 | Fixed RAM | 1.2 GB | 1.2 GB | 12.3 GB |
 
-- **With vision, llama.cpp never fits completely.** The model takes 30.9 GiB and vision 2.3 GiB. Less context does not help, because 128K of KV cache is only 680 MiB.
+- **With vision, llama.cpp never fits completely.** The model takes 30.2 GiB and vision 2.3 GiB. Less context does not help, because 128K of KV cache is only 680 MiB.
 - **Keep all experts on the card in llama.cpp.** `-ncmoe 0` to `3` are the same, because the first three layers have no experts. `-ncmoe 4` fell to 42 / 52 t/s.
 - The MTP drafter slowed llama.cpp down to 27 / 22 t/s, since layers had to move to RAM to make room for it.
 - `-ub 2048` needs a 2.5 GB compute buffer and pushes the model out. Use 256 to 512.
