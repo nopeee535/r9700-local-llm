@@ -2,7 +2,7 @@
 
 A patch for `strata-nemochonk` 0.1.96 (Strata v0.2.44) that serves up to 8 conversations at once. In daily use on one R9700 with 4 slots since 27 December 2026. **Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#batching-my-daily-setup).
 
-Upstream is working on batching for NVIDIA in [PR #11742](https://github.com/Niko1221/Strata/pull/11742) (draft). Use that once it covers your card.
+Upstream has two open pull requests for the same feature, as of 28 December 2026: [#11742](https://github.com/Niko1221/Strata/pull/11742) for one NVIDIA card (draft) and [#12085](https://github.com/Niko1221/Strata/pull/12085) with up to 8 slots and HIP code, but not yet tested on a GPU according to its description. Use the official version once it covers your card.
 
 ## What it adds
 
@@ -13,9 +13,10 @@ Upstream is working on batching for NVIDIA in [PR #11742](https://github.com/Nik
 | `id_slot` in the request | The request runs in this slot and replaces only that conversation |
 | `POST /slots/N?action=erase` | Clears an idle slot. Its conversation moves to host RAM |
 | `cache_owner` in the request | `<name>:<rank>:<hold s>:<keep s>` for the RAM cache. While the hold time runs, only an equal or higher rank (1 = highest) can evict it. After the keep time the memory is freed |
+| `POST /slots/vram-<MiB>-<s>?action=lend` | Frees VRAM for another program, such as speech recognition: gives back unused chunks of the context pool until `<MiB>` are free. Valid for `<s>` seconds. `vram-0-<s>` extends the loan, `vram-0-0` ends it. The engine then takes the memory back itself |
 | `/metrics` → `conversation_cache.entries` | Lists the conversations in RAM. `POST /slots/rID?action=erase` drops one |
 
-Pictures work in any slot. While one conversation reads a long prompt, the others keep writing (`NCX_BATCH_SHARE`, `NCX_BATCH_CHUNK`).
+Pictures work in any slot, and the vision encoder frees its scratch memory after each request (it kept up to 1.4 GiB before). While one conversation reads a long prompt, the others keep writing (`NCX_BATCH_SHARE`, `NCX_BATCH_CHUNK`).
 
 ## Build
 
@@ -38,6 +39,7 @@ Then run it with the patched `terminal/serve/server.py` and add `--parallel 4 --
 
 - Only built and tested for gfx1201 on Linux 7.3.8 with one card. The shared pool needs HIP. Older kernels have a [memory mapping problem](../../docs/r9700.md#stale-gpu-translations-before-linux-738).
 - Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. With CPU experts, output differs between runs anyway, so I could only check that answers are correct.
+- A loan never drops a conversation that does not fit into host RAM. If the pool is in use, the request changes nothing, so check the free VRAM before you start the other program.
 - Requests with `logit_bias`, `logprobs` or penalties are refused by the server for this model.
 
 ## License

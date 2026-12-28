@@ -33,5 +33,20 @@ Qwen3-ASR 1.7B Q8 and Qwen3-TTS 1.7B Q8, both through llama.cpp on Vulkan.
 
 **Long-run test, 22 December 2026:** 288 clips of 25 s (a two-hour meeting), three at a time, while Glimmer wrote in four slots with a 1.25M pool and also read 4K pictures. It took 201 s without errors, peaked at 32,488 of 32,624 MiB, and nothing was evicted from VRAM.
 
+### Next to Mistral 5 Nano, 28 December 2026
+
+[Mistral 5 Nano](models/mistral-5-nano.md) leaves only about 1.6 GiB of VRAM free. My [Strata patch](../strata/nemochonk-batching/README.md) therefore lends about 2 GiB of unused context pool while speech runs, and takes it back afterwards. Same two-hour meeting, three clips at a time, next to three writing chats and 15 pictures (1080p and 4K):
+
+| | Result |
+|---|---|
+| Recognition | 220 s for two hours of audio (33 × real time), no errors, all on the GPU |
+| Each chat | 21 t/s (median) |
+| Each picture | 5–8 s |
+| Lowest free VRAM | 257 MiB (66 MiB before I raised the margin next to pictures from 64 to 256 MiB) |
+
+About 80 MiB of the engine still moved to system RAM and stayed there until a restart. These were 2 MiB chunks of the context pool, not experts. It happened when the vision encoder allocated more than 1 GiB at once, even with 257 MiB free. I have not checked whether they return to VRAM when a chat uses them.
+
+### Settings
+
 - For `llama-tts`, set `-c 2048 -b 512 -ub 256 -fit off`. The default context took about 4.5 GB, and layers silently moved to the CPU.
 - Write out abbreviations, codes and numbers before text-to-speech. The model read "A-4711" as single digits.

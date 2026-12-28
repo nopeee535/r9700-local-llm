@@ -98,7 +98,7 @@ Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden 
 
 ### Batching: an experiment
 
-**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.44 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has a [draft for NVIDIA](https://github.com/Niko1221/Strata/pull/11742).
+**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.44 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
 
 Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
 
@@ -185,4 +185,4 @@ With these limits the container used 12–14 GB. With batching and the larger po
 
 Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 144–191 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
 
-The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs 14–15 GiB of system RAM. Text-to-speech no longer fits on the card next to it. Muse Glimmer remains my way back.
+The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs 14–15 GiB of system RAM. Speech recognition and text-to-speech only fit next to it because the engine [lends VRAM](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026) from its context pool. Muse Glimmer remains my way back.

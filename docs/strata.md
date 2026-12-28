@@ -94,13 +94,14 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 
 ## My upstream reports
 
-| Item | Topic | State on 27 December 2026 |
+| Item | Topic | State on 28 December 2026 |
 |---|---|---|
 | [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
 | [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | open |
 | [#9381](https://github.com/Niko1221/Strata/issues/9381) | Honour `id_slot` in `strata-q4-lite` | open |
 | [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | open |
 | [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | open |
+| [#11968](https://github.com/Niko1221/Strata/issues/11968) | `strata-nemochonk` built with ROCm 7.10 returns garbage on gfx1201 | open |
 
 My Qwen4 build contained changes from other contributors' pull requests as well as my own, so I do not publish it. The [batching patch for Mistral 5 Nano](../strata/nemochonk-batching/README.md) is my own work on top of Strata.
 

@@ -13,14 +13,22 @@
 namespace ncx {
 struct KvPool {
     static constexpr size_t CHUNK = (size_t)2 << 20;
+    static constexpr size_t SPARE = (size_t)256 << 20;  // this much VRAM stays free next to a picture as well; speech recognition grows by another ~130 MiB in long runs
     int dev = 0;
     std::vector<hipMemGenericAllocationHandle_t> free_;
-    size_t total = 0;
+    size_t total = 0, lent = 0;  // lent: chunks currently lent to other programs
+    hipMemAllocationProp prop = {};
+    char used_f[96] = "", total_f[96] = "";
     bool init(int d, size_t chunks) {
         dev = d;
         rlimit rl{};  // each chunk holds a file descriptor
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < chunks + 1024) { rl.rlim_cur = std::min<rlim_t>(rl.rlim_max, chunks + 1024); setrlimit(RLIMIT_NOFILE, &rl); }
-        hipMemAllocationProp prop = {};
+        char bus[32] = "";
+        if (hipDeviceGetPCIBusId(bus, sizeof bus, d) == hipSuccess) {
+            for (char* c = bus; *c; ++c) if (*c >= 'A' && *c <= 'F') *c += 32;
+            std::snprintf(used_f, sizeof used_f, "/sys/bus/pci/devices/%s/mem_info_vram_used", bus);
+            std::snprintf(total_f, sizeof total_f, "/sys/bus/pci/devices/%s/mem_info_vram_total", bus);
+        }
         prop.type = hipMemAllocationTypePinned;
         prop.location.type = hipMemLocationTypeDevice;
         prop.location.id = d;
@@ -34,6 +42,39 @@ struct KvPool {
         }
         total = chunks;
         return true;
+    }
+    // free VRAM as the driver sees it: includes Vulkan programs, hipMemGetInfo does not. false = not readable
+    bool vram_free(size_t& out) const {
+        unsigned long long u = 0, t = 0;
+        bool ok = false;
+        if (FILE* f = std::fopen(used_f, "r")) { ok = std::fscanf(f, "%llu", &u) == 1; std::fclose(f); }
+        if (FILE* f = std::fopen(total_f, "r")) { ok = ok && std::fscanf(f, "%llu", &t) == 1; std::fclose(f); } else ok = false;
+        out = ok && t > u ? (size_t)(t - u) : 0;
+        return ok;
+    }
+    // give n free chunks back to the system
+    size_t lend(size_t n) {
+        size_t k = 0;
+        for (; k < n && !free_.empty(); ++k) {
+            if (hipMemRelease(free_.back()) != hipSuccess) { std::fprintf(stderr, "[kvpool] hipMemRelease failed\n"); std::exit(5); }
+            free_.pop_back();
+            ++lent;
+        }
+        return k;
+    }
+    // take back at most n lent chunks, only from memory that is really free: otherwise the driver moves other programs to host RAM
+    size_t reclaim(size_t n) {
+        size_t f = 0, k = 0;
+        if (!vram_free(f)) return 0;
+        const size_t rest = SPARE;
+        n = std::min({n, lent, f > rest ? (f - rest) / CHUNK : (size_t)0});
+        for (; k < n; ++k) {
+            hipMemGenericAllocationHandle_t h = nullptr;
+            if (hipMemCreate(&h, CHUNK, &prop, 0) != hipSuccess) break;
+            free_.push_back(h);
+            --lent;
+        }
+        return k;
     }
 };
 struct KvPoolBuf {

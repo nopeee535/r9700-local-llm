@@ -71,6 +71,23 @@ patch("ncx_main.cu", [
                                                        conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0,"""),
 ])
+# Vision encoder: asks before growing its scratch and frees it after the request (otherwise up to 1.4 GiB stay in use)
+patch("ncx_vision.hpp", [
+ ("#include <cstdint>\n#include <memory>\n", "#include <cstdint>\n#include <functional>\n#include <memory>\n"),
+ ("struct NcxVisionImpl;\n", "struct NcxVisionImpl;\ninline std::function<bool(size_t)> ncx_vision_room;  // batch-0244: false = no VRAM\n"),
+ ("    size_t vram_bytes() const;", "    void trim();                // free the scratch on the card\n    size_t vram_bytes() const;"),
+])
+patch("ncx_vision.cu", [
+ ("            act_bytes = 0;\n            VCK(cudaMalloc(&act, off));", "            act_bytes = 0;\n            if (ncx_vision_room && !ncx_vision_room(off)) { err = \"no VRAM for the image scratch\"; return false; }\n            VCK(cudaMalloc(&act, off));"),
+ ("size_t NcxVision::vram_bytes() const {", """void NcxVision::trim() {
+    if (!impl || !impl->gpu || !impl->g->act) return;
+    cudaFree(impl->g->act);
+    impl->g->act = nullptr;
+    impl->g->act_bytes = 0;
+}
+
+size_t NcxVision::vram_bytes() const {"""),
+])
 # Parking: split copies at chunk borders; on restore clear only the slot, not the whole engine
 patch("ncx_serve.inc", [
  ("CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));", "e.kv_copy(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost);"),
@@ -82,7 +99,8 @@ patch("ncx_serve.inc", [
  ("    const int pc = (int)ck.toks.size();\n    e.reset();", "    const int pc = (int)ck.toks.size();\n    if (e.kv_slots > 1) e.slot_zero(); else e.reset();"),
 ])
 print("ok")
-# Server: a request's `id_slot` is honoured, POST /slots/N?action=erase clears an idle slot, /slots/rN?action=erase drops a parked conversation.
+# Server: a request's `id_slot` is honoured, POST /slots/N?action=erase clears an idle slot, /slots/rN?action=erase drops a parked conversation,
+# POST /slots/vram-<MiB>-<s>?action=lend lends VRAM from the context pool.
 patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
  ("                else:\n                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))",
   """                elif self._named_slots():
@@ -131,6 +149,11 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
         with self.slot_cv:
             self._send(f"BFORGET {cid}")
 
+    def vram_lend(self, mib: int, lease_s: int) -> None:
+        \"\"\"Lend VRAM out of the context pool until `mib` MiB are free, for `lease_s` seconds (0 MiB: extend the lease, 0 0: end it).\"\"\"
+        with self.slot_cv:
+            self._send(f"BVRAM {mib} {lease_s}")
+
     def pick_slot(self, prompt: list[int], patience_until: float | None = None, want: int | None = None) -> int | None:"""),
  ("split=getattr(self, \"split_engine\", False))   # (the hold's key goes on per leg: leg_keys below)", """split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         owner = (sampling or {}).get("cache_owner")     # "<name>:<rank>:<hold s>:<keep s>": how long the engine keeps this conversation in RAM, and for whom
@@ -159,6 +182,11 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
             if self.loaded() and not self.engine.slot_erase(int(slot)):
                 return error(409, "the slot is busy")
             return 200, {"id_slot": int(slot), "n_erased": 0}
+        lend = re.fullmatch(r"vram-([0-9]{1,5})-([0-9]{1,4})", slot)     # POST /slots/vram-<MiB>-<lease s>?action=lend
+        if action == "lend" and lend and callable(getattr(self.engine, "_named_slots", None)) and self.engine._named_slots():
+            if self.loaded():
+                self.engine.vram_lend(int(lend[1]), int(lend[2]))
+            return 200, {"requested_mib": int(lend[1]), "lease_s": int(lend[2])}
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled"""),
 ])

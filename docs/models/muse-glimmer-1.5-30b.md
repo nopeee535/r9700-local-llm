@@ -43,7 +43,7 @@ The speed gain is 1–2 %, which is within noise. I updated because b13700 fixes
 | 1.6M | – | about 1 GiB moves to system RAM |
 | 2M with KV `q4_0` | 28,314 MiB | fits, quality not tested |
 
-KV in `f16` does not fit even at 1M.
+KV in `f16` does not fit even at 1M. Each slot could use up to 1M. With the newer drafter I ran a pool of 1,277,952 tokens (1.22M). The longest prompt I tested was 248K, so these pool sizes show what fits, not how well the model works at that length.
 
 ## Notes
 
