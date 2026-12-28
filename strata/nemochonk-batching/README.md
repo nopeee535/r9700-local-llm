@@ -18,6 +18,12 @@ Upstream has two open pull requests for the same feature, as of 28 December 2026
 
 Pictures work in any slot, and the vision encoder frees its scratch memory after each request (it kept up to 1.4 GiB before). While one conversation reads a long prompt, the others keep writing (`NCX_BATCH_SHARE`, `NCX_BATCH_CHUNK`).
 
+### Fix: long chats read again from the start
+
+Strata v0.2.44 puts remembered thinking back into old replies and finds them by the same answer and the end of the message before. If the model makes the same tool call twice, first without and later with thinking, the new thinking can end up in the old call. The prompt then changes in the middle and the cache no longer fits. In one opencode session this cost 124,962 tokens and 75 seconds. It is typical for agents that wait and check again.
+
+With this patch, the server stops restoring from the first reply the client sent back with its thinking. It also remembers replies that had none, and picks the closest match. I replayed that session: before, the thinking was in the wrong reply in all 6 requests after the repeated call, now in none. The open pull request [#11314](https://github.com/Niko1221/Strata/pull/11314) solves the same problem more thoroughly, by comparing the whole conversation before each reply. Use that once it is merged.
+
 ## Build
 
 ```bash

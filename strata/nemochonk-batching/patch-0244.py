@@ -135,6 +135,18 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
                 return best
         return None if self.slot_busy[want] else want
 
+    def _slot_swapped(self, slot: int, was: list, was_prompt: list, prompt: list[int], reused: int) -> None:
+        \"\"\"The engine continued this prompt from a conversation another idle slot held: it does not copy it but swaps the two slots' numbers
+        (ncx_serve_batch.inc, `same`).  So that slot holds now what this one held before (`was`), and no longer the conversation.\"\"\"
+        if reused <= 0 or was[:reused] == prompt[:reused]:
+            return
+        with self.slot_cv:
+            for b in range(self.batch):
+                if (b != slot and not self.slot_busy[b] and self.slot_held[b][:reused] == prompt[:reused]
+                        and 0 < len(self.slot_prompt[b]) <= reused + 64):
+                    self.slot_held[b], self.slot_prompt[b] = was, was_prompt
+                    return
+
     def slot_erase(self, slot: int) -> bool:
         \"\"\"Clear an idle slot (the engine keeps its conversation in RAM while there is room).  False: it is busy.\"\"\"
         with self.slot_cv:
@@ -169,6 +181,16 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
             return
         m = self.NCX_ON.search(line)
 """),
+ ("                    self.slot_held[slot] = []               # the admission overwrites what the slot held\n",
+  """                    was, was_prompt = self.slot_held[slot], self.slot_prompt[slot]      # (_slot_swapped)
+                    self.slot_held[slot] = []               # the admission overwrites what the slot held
+"""),
+ ("                    cont = bool(self._ctl_result and self._ctl_result[1])\n                    admission_pending = cont\n",
+  """                    if self._named_slots() and not yielded_legs:
+                        self._slot_swapped(slot, was, was_prompt, prompt, self.reused)
+                    cont = bool(self._ctl_result and self._ctl_result[1])
+                    admission_pending = cont
+"""),
  ("        free = [b for b in self.slot_order if not self.slot_busy[b]]\n        if not free:\n            return None\n        gs =",
   "        if want is not None:\n            return self._pick_wanted(prompt, want)\n        free = [b for b in self.slot_order if not self.slot_busy[b]]\n        if not free:\n            return None\n        gs ="),
  ("        if not self.slot_save_path or not hasattr(self.engine, \"session_file\"):\n            return error(501, \"slot save/restore is disabled",
@@ -189,4 +211,38 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
             return 200, {"requested_mib": int(lend[1]), "lease_s": int(lend[2])}
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled"""),
+ # Restored thinking only goes into the reply it belongs to: the same call once without and once with thinking made the server read 125K tokens again. See Strata PR #11314.
+ ("        if not key or not reasoning:\n            return\n        written = self.recent_reasoning.setdefault(key, [])\n        written.append((self.tok.decode(ids[-160:]), reasoning))\n",
+  """        if not key:
+            return
+        # a reply without thinking is kept as "" (_reasoning_for): its turn must not take the thinking of a later reply
+        # with the same answer.  The first reply after a prompt end stays: a turn already sent must not change.
+        written = self.recent_reasoning.setdefault(key, [])
+        ctx = self.tok.decode(ids[-160:])
+        if all(c != ctx for c, _ in written):
+            written.append((ctx, reasoning))
+"""),
+ ("        if not self.recent_reasoning:\n            return\n        for i, m in enumerate(messages):\n",
+  """        if not self.recent_reasoning:
+            return
+        # a client that sends thinking back keeps it: from its first such turn on, a turn without thinking had none
+        own = next((i for i, m in enumerate(messages) if m.get("role") == "assistant"
+                    and (m.get("reasoning_content") or "").strip()), len(messages))
+        for i, m in enumerate(messages[:own]):
+"""),
+ ("            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:\n",
+  "            elif r is None and log and key and m is messages[-2 if len(messages) > 1 else -1]:\n"),
+ ("""        for ctx, r in reversed(written):   # only the template's turn markers may follow it
+            at = ctx.rfind(tail)
+            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+                return r
+        return None
+""", """        best = None
+        for ctx, r in written:   # only the template's turn markers may follow it: the least text after it is the closest match, the oldest wins a tie
+            at = ctx.rfind(tail)
+            rest = len(ctx) - at - len(tail)
+            if at >= 0 and rest <= 80 and (best is None or rest < best[0]):
+                best = (rest, r)
+        return best and best[1]   # "": that reply had no thinking
+"""),
 ])
