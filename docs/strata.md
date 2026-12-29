@@ -91,7 +91,7 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 - After a watchdog abort, `/health` shows `loaded: false` until the next request restarts the engine. That is intended.
 - **Build with the ROCm version of the official package** (7.14.1 for 0.1.96). ROCm 7.10 gave garbage from unpatched source.
 - **The official Linux HIP package of 0.1.97 is reported to crash at start** ([#12253](https://github.com/Niko1221/Strata/issues/12253)). It did start on my machine. Long prompts can also crash with `--kv-resident` ([#12264](https://github.com/Niko1221/Strata/issues/12264)). `--kv-resident 0` should avoid that; I run with it.
-- **`tool_choice: "none"` with Mistral 5 Nano in v0.2.45** can return a raw `[TOOL_CALLS]…` as text. Leave out `tools` in that request.
+- **`tool_choice: "none"` with Mistral 5 Nano in v0.2.45** can return a raw `[TOOL_CALLS]…` as text ([#12326](https://github.com/Niko1221/Strata/issues/12326)). Leave out `tools` in that request.
 - To test an own engine build, point `STRATA_COMPONENTS_DIR` to a separate folder instead of changing the installed one.
 
 ## My upstream reports
@@ -104,6 +104,7 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 | [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | open |
 | [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | open |
 | [#11968](https://github.com/Niko1221/Strata/issues/11968) | `strata-nemochonk` built with ROCm 7.10 returns garbage on gfx1201 | open |
+| [#12326](https://github.com/Niko1221/Strata/issues/12326) | Mistral 5 Nano: `tool_choice: "none"` returns the raw tool call as text since v0.2.45 | open |
 
 My Qwen4 build contained changes from other contributors' pull requests as well as my own, so I do not publish it. The [batching patch for Mistral 5 Nano](../strata/nemochonk-batching/README.md) is my own work on top of Strata.
 
