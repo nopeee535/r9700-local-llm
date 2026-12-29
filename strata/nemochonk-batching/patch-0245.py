@@ -1,9 +1,9 @@
-"""Adds batching to strata-nemochonk 0.1.96 (Strata v0.2.44): patch-0244.py <Strata source folder>. Stops if a place does not match exactly.
+"""Adds batching to strata-nemochonk 0.1.97 (Strata v0.2.45): patch-0245.py <Strata source folder>. Stops if a place does not match exactly.
 Contains excerpts from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors."""
 import shutil, sys
 from pathlib import Path
 me = Path(__file__).resolve().parent; d = Path(sys.argv[1]) / "engine/src/nemochonk/ncx"
-for f in ("ncx_kvpool.hpp", "ncx_batch_engine.inc", "ncx_serve_batch.inc"): shutil.copy(me / f, d / f)
+for f in ("ncx_kvpool.hpp", "ncx_batch_engine.inc", "ncx_serve_batch.inc", "ncx_spill.hpp"): shutil.copy(me / f, d / f)
 def patch(name, reps):
     p = name if isinstance(name, Path) else d / name; s = p.read_text()
     for a, b, *n in reps:
@@ -12,7 +12,7 @@ def patch(name, reps):
         s = s.replace(a, b)
     p.write_text(s)
 patch("ncx_main.cu", [
- ('#include "ncx_elastic_hip.hpp"\n', '#include "ncx_elastic_hip.hpp"\n#include "ncx_kvpool.hpp"\n'),
+ ('#include "ncx_elastic_hip.hpp"\n', '#include "ncx_elastic_hip.hpp"\n#include "ncx_kvpool.hpp"\n#include "ncx_spill.hpp"\n'),
  ("    int pos = 0;\n", """    int pos = 0;
     // several conversations (--parallel N), see ncx_batch_engine.inc
     struct BLayer { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* s = nullptr; void *kc = nullptr, *vc = nullptr; bf16* ikc = nullptr; };
@@ -33,11 +33,11 @@ patch("ncx_main.cu", [
     void forward_batch(const int* ids, const int* slots, int T);
     void run_dsa_batch(size_t li, int T);
 """),
- ("        if (!elastic_plan) state += kv_full_bytes;", """        if (kv_slots > 1) state += kv_full_bytes / max_ctx * std::max(max_ctx, kv_pool_tokens) +
+ ("        if (kv_stream_on) {\n            // Only the compact", """        if (kv_slots > 1) state += kv_full_bytes / max_ctx * std::max(max_ctx, kv_pool_tokens) +
                                    (kv_slots - 1) * (double)ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        else if (!elastic_plan) state += kv_full_bytes;"""),
- ("elastic_kv = allow_vmm_probe && ncx::ElasticBuf::supported(0);", "elastic_kv = kv_slots <= 1 && allow_vmm_probe && ncx::ElasticBuf::supported(0);"),
- ("                if (kv_elastic) {\n                    d.kc = kv_arena.add(kv_rb);", "                if (kv_slots > 1) {  // slots_alloc()\n                } else if (kv_elastic) {\n                    d.kc = kv_arena.add(kv_rb);"),
+        else if (kv_stream_on) {
+            // Only the compact"""),
+ ("                if (kv_stream_on) {\n                    if (!d.kv_stream.init(", "                if (kv_slots > 1) {  // slots_alloc()\n                } else if (kv_stream_on) {\n                    if (!d.kv_stream.init("),
  ("    pack.release_sec1();\n    double t1 = now_s();", "    if (kv_slots > 1 && !slots_alloc()) return false;\n    pack.release_sec1();\n    double t1 = now_s();"),
  ("void Engine::run_gdp(Layer& l, int T, bool skip_wo) {", '#include "ncx_batch_engine.inc"\nvoid Engine::run_gdp(Layer& l, int T, bool skip_wo) {'),
  ("    const bool rec_commit = record_hist && T <= HIST_SLOTS", """    if (bn) {
@@ -58,35 +58,26 @@ patch("ncx_main.cu", [
  ('#include "ncx_serve.inc"\n', '#include "ncx_serve.inc"\n#include "ncx_serve_batch.inc"\n'),
  ('        else if (a == "--tmax")', '        else if (a == "--parallel" || a == "--slots" || a == "--batch") par_arg = std::atoi(nx().c_str());\n        else if (a == "--kv-pool-tokens") pool_tok_arg = std::atoi(nx().c_str());\n        else if (a == "--tmax")'),
  ("    bool tmax_arg_set = false;\n", "    bool tmax_arg_set = false;\n    int par_arg = 1, pool_tok_arg = 0;\n"),
- ("    Engine e;\n    if (kv_arg_set) {", """    Engine e;
+ ("    e.kv_grow_arg = kv_grow_cli;\n    if (kv_arg_set) {", """    e.kv_grow_arg = kv_grow_cli;
     if (cmd == "serve" && par_arg > 1) {
         e.kv_slots = std::min(par_arg, 8);
         e.kv_pool_tokens = pool_tok_arg > 0 ? pool_tok_arg : ctx;
+        e.kv_resident_arg = e.kv_grow_arg = 0;  // the context comes from the shared pool (otherwise --kv-resident can switch itself on from 128K, depending on free RAM)
         e.use_graph = false;  // recorded graphs keep the pointers of one slot
         spec_arg = 0;
         if (!dmtp_path.empty()) { std::fprintf(stderr, "[batch] --parallel runs without a drafter: --dmtp5 is not loaded\\n"); dmtp_path.clear(); }
     }
     if (kv_arg_set) {"""),
  ("        return run_serve_ncx(e, tmax, prefix_cache_arg != 0,", """        if (e.kv_slots > 1) return run_serve_ncx_batch(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                                                       conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                                                       conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, model);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0,"""),
 ])
-# Vision encoder: asks before growing its scratch and frees it after the request (otherwise up to 1.4 GiB stay in use)
+# Vision encoder: asks before growing its scratch (Strata frees it itself since 0.2.45: release_scratch)
 patch("ncx_vision.hpp", [
- ("#include <cstdint>\n#include <memory>\n", "#include <cstdint>\n#include <functional>\n#include <memory>\n"),
- ("struct NcxVisionImpl;\n", "struct NcxVisionImpl;\ninline std::function<bool(size_t)> ncx_vision_room;  // batch-0244: false = no VRAM\n"),
- ("    size_t vram_bytes() const;", "    void trim();                // free the scratch on the card\n    size_t vram_bytes() const;"),
+ ("struct NcxVisionImpl;\n", "struct NcxVisionImpl;\ninline std::function<bool(size_t)> ncx_vision_room;  // Batching: false = no VRAM\n"),
 ])
 patch("ncx_vision.cu", [
- ("            act_bytes = 0;\n            VCK(cudaMalloc(&act, off));", "            act_bytes = 0;\n            if (ncx_vision_room && !ncx_vision_room(off)) { err = \"no VRAM for the image scratch\"; return false; }\n            VCK(cudaMalloc(&act, off));"),
- ("size_t NcxVision::vram_bytes() const {", """void NcxVision::trim() {
-    if (!impl || !impl->gpu || !impl->g->act) return;
-    cudaFree(impl->g->act);
-    impl->g->act = nullptr;
-    impl->g->act_bytes = 0;
-}
-
-size_t NcxVision::vram_bytes() const {"""),
+ ("            cudaError_t me = cudaMalloc(&act, off);\n", "            if (ncx_vision_room && !ncx_vision_room(off)) { err = \"no VRAM for the image scratch\"; return false; }\n            cudaError_t me = cudaMalloc(&act, off);\n"),
 ])
 # Parking: split copies at chunk borders; on restore clear only the slot, not the whole engine
 patch("ncx_serve.inc", [
@@ -109,11 +100,29 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))"""),
  ("        has_muse_images = bool(getattr(self, \"muse_engine\", False) and (sampling or {}).get(\"strata_hy4_images\"))\n        keys0",
   """        want = self._wanted_slot(sampling)               # the slot the request names (id_slot), None: the server's choice
+        cancel._strata_want = want                       # (_slot_ready)
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0"""),
  ("slot = self.pick_slot(prompt, patience_until=patience)", "slot = self.pick_slot(prompt, patience_until=patience, want=want)"),
  ("if self.pick_slot(prompt, patience_until=patience) is None:", "if self.pick_slot(prompt, patience_until=patience, want=want) is None:", 2),
- ("    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:", """    def _named_slots(self) -> bool:
+ # tool_choice "none": 0.2.45 keeps the tools in the prompt and bans the call opener through logit_bias. strata-nemochonk has no logit_bias, so the call
+ # ends up as raw text ([TOOL_CALLS]name[ARGS]...) in the answer. Hide the tools instead, as up to 0.2.44.
+ ("\n            no_tools = tool_choice_of(req.get(\"tool_choice\"))[0] == \"none\"\n", "\n            no_tools = tool_choice_of(req.get(\"tool_choice\"))[0] == \"none\"\n            if no_tools and not svc._supports_logit_bias():\n                tools = None\n", 3),
+ ("\n                no_tools = tool_choice_of(req.get(\"tool_choice\"))[0] == \"none\"\n", "\n                no_tools = tool_choice_of(req.get(\"tool_choice\"))[0] == \"none\"\n                if no_tools and not svc._supports_logit_bias():\n                    tools = None\n", 1),
+ # Since 0.2.45 the oldest waiting request always goes first, even if it only waits for its own busy slot: it would hold back all others
+ # whose slot is free.
+ ("            ordered.extend(sleeping.values())\n", "            ordered.extend(e for e in sleeping.values() if self._slot_ready(e[4]))\n"),
+ # Since 0.2.45 the server sends a request without a slot after 2 s of silence: it would evict a held conversation
+ ("            return \"disabled\"\n        prompt = getattr(self, \"_last_warmup_prompt\", None)\n",
+  "            return \"disabled\"\n        if callable(getattr(self.engine, \"_named_slots\", None)) and self.engine._named_slots():\n            return \"disabled\"\n        prompt = getattr(self, \"_last_warmup_prompt\", None)\n"),
+ ("    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:", """    def _slot_ready(self, cancel) -> bool:
+        \"\"\"Can this sleeping request go on now?  One that names a slot waits for that slot only and must not hold back the others.\"\"\"
+        if not self._named_slots():
+            return True
+        want = getattr(cancel, "_strata_want", None)
+        return not all(self.slot_busy) if want is None else not self.slot_busy[want]
+
+    def _named_slots(self) -> bool:
         \"\"\"strata-nemochonk with --parallel N (batch-0244): BGEN runs in the slot it names, BDROP clears one.\"\"\"
         return getattr(self, "nemochonk_engine", False) is True and self.batch > 1
 
@@ -172,12 +181,24 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
         if self._named_slots() and isinstance(owner, str) and re.fullmatch(r"[\\w.~-]{1,90}:\\d:\\d{1,6}:\\d{1,6}", owner, re.ASCII):
             keys0 += f" owner={owner}\""""),
  ("    NCX_RESTORE = re.compile(", """    NCX_LIST = re.compile(r"\\[ncx\\] conv-cache: list n=(\\d+) bytes=(\\d+) parks=(\\d+) restores=(\\d+) evictions=(\\d+) expired=(\\d+) \\|(.*)")
+    NCX_SPILL = re.compile(r"\\[ncx\\] conv-spill: list n=\\d+ bytes=(\\d+) budget=(\\d+) writes=(\\d+) restores=(\\d+) evictions=(\\d+) expired=(\\d+) \\|(.*)")
     NCX_RESTORE = re.compile("""),
+ ("    def _ncx_line(self, line: str, now: float) -> None:\n", """    @staticmethod
+    def _ncx_entries(text: str) -> list:
+        names = ("id", "owner", "prio", "tokens", "mib", "last", "hold_s", "keep_s")
+        return [{k: v if k == "owner" else int(v) for k, v in zip(names, e.split(","))} for e in text.split()]
+
+    def _ncx_line(self, line: str, now: float) -> None:
+"""),
  ("        m = self.NCX_ON.search(line)\n", """        m = self.NCX_LIST.search(line)
         if m:                                           # batch-0244: the whole state in one line
             st["parked"], st["bytes"], st["parks"], st["restores"], st["evictions"], st["expired"] = (int(x) for x in m.groups()[:6])
-            names = ("id", "owner", "prio", "tokens", "mib", "last", "hold_s", "keep_s")
-            st["entries"] = [{k: v if k == "owner" else int(v) for k, v in zip(names, e.split(","))} for e in m.group(7).split()]
+            st["entries"] = self._ncx_entries(m.group(7))
+            return
+        m = self.NCX_SPILL.search(line)
+        if m:                                           # the same list for the conversations on the SSD (NCX_SPILL_DIR)
+            st["ssd"] = dict(zip(("bytes", "budget_bytes", "writes", "restores", "evictions", "expired"), (int(x) for x in m.groups()[:6])),
+                             entries=self._ncx_entries(m.group(7)))
             return
         m = self.NCX_ON.search(line)
 """),
@@ -211,38 +232,4 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
             return 200, {"requested_mib": int(lend[1]), "lease_s": int(lend[2])}
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled"""),
- # Restored thinking only goes into the reply it belongs to: the same call once without and once with thinking made the server read 125K tokens again. See Strata PR #11314.
- ("        if not key or not reasoning:\n            return\n        written = self.recent_reasoning.setdefault(key, [])\n        written.append((self.tok.decode(ids[-160:]), reasoning))\n",
-  """        if not key:
-            return
-        # a reply without thinking is kept as "" (_reasoning_for): its turn must not take the thinking of a later reply
-        # with the same answer.  The first reply after a prompt end stays: a turn already sent must not change.
-        written = self.recent_reasoning.setdefault(key, [])
-        ctx = self.tok.decode(ids[-160:])
-        if all(c != ctx for c, _ in written):
-            written.append((ctx, reasoning))
-"""),
- ("        if not self.recent_reasoning:\n            return\n        for i, m in enumerate(messages):\n",
-  """        if not self.recent_reasoning:
-            return
-        # a client that sends thinking back keeps it: from its first such turn on, a turn without thinking had none
-        own = next((i for i, m in enumerate(messages) if m.get("role") == "assistant"
-                    and (m.get("reasoning_content") or "").strip()), len(messages))
-        for i, m in enumerate(messages[:own]):
-"""),
- ("            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:\n",
-  "            elif r is None and log and key and m is messages[-2 if len(messages) > 1 else -1]:\n"),
- ("""        for ctx, r in reversed(written):   # only the template's turn markers may follow it
-            at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
-                return r
-        return None
-""", """        best = None
-        for ctx, r in written:   # only the template's turn markers may follow it: the least text after it is the closest match, the oldest wins a tie
-            at = ctx.rfind(tail)
-            rest = len(ctx) - at - len(tail)
-            if at >= 0 and rest <= 80 and (best is None or rest < best[0]):
-                best = (rest, r)
-        return best and best[1]   # "": that reply had no thinking
-"""),
 ])

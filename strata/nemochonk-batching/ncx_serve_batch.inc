@@ -7,12 +7,16 @@
 // evict them; after the keep time the engine frees the memory. BFORGET <id> drops one at once.
 // BVRAM <MiB> <s>: lend VRAM until this much is free, e.g. for speech recognition: free chunks of the context pool first, then conversations whose hold
 // time has expired move to host RAM. Valid for <s> seconds, `BVRAM 0 <s>` extends, `BVRAM 0 0` ends it. Afterwards the engine takes everything back itself.
+// With NCX_SPILL_DIR, conversations that find no room in host RAM or expire there go to the SSD (ncx_spill.hpp) and return from there to a slot.
+// On exit, conversations in slots and in host RAM are saved as well, for at most NCX_SPILL_QUIT_S (8) seconds.
 // Prompts are read in chunks. If another conversation is writing, it gets NCX_BATCH_SHARE x the duration of each chunk for decoding.
 #include <malloc.h>
 #include <chrono>
 #include <ctime>
 #include <tuple>
-static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis, int conv_cache_mib, int conv_cache_slots, int conv_min_tokens) {
+static volatile std::sig_atomic_t ncx_term = 0;
+static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis, int conv_cache_mib, int conv_cache_slots, int conv_min_tokens,
+                               const std::string& model) {
     using clk_t = uint64_t;
     mallopt(M_MMAP_THRESHOLD, 4 << 20);  // checkpoints (~28 MiB each) as separate mappings: freeing them returns the memory to the system at once
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
@@ -71,6 +75,10 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
     bool blocked = false;
     std::vector<float> row(VOCAB);
     NcxBatchSampler sampler;
+    // keep encoded pictures (as run_serve_ncx does since 0.2.45, #11394, here at most 64 MiB): if a conversation is lost, only its text has to be read again
+    struct ImgEmb { uint64_t h = 0, b = 0; clk_t used = 0; int n = 0; std::vector<uint16_t> emb; };
+    std::vector<ImgEmb> img_cache;
+    size_t img_cache_bytes = 0;
 
     auto imgs_at = [&](const Conv& c, size_t lim, std::vector<NcxImgSig>& out) -> bool {
         out.clear();
@@ -103,6 +111,12 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         k.used = ++clock;
         c.cks.push_back(std::move(k));
     };
+    // longest first; two checkpoints a few tokens apart (before/after the thinking block) serve the same purpose: only the shorter one stays. This keeps one
+    // from the previous turn as well, so editing the last message does not read everything again
+    auto thin = [](std::vector<NcxCkpt>& k) {
+        std::sort(k.begin(), k.end(), [](const NcxCkpt& a, const NcxCkpt& b) { return a.toks.size() > b.toks.size(); });
+        for (size_t i = 1; i + 1 < k.size();) if (k[i].toks.size() - k[i + 1].toks.size() < 64) k.erase(k.begin() + (long)i); else ++i;
+    };
     auto unpark = [&](size_t i) { parked_bytes -= parked[i]->total_bytes(); parked.erase(parked.begin() + (long)i); };
     auto report = [&]() {  // the whole state in one line, the server reads it from the log (/metrics conversation_cache.entries)
         std::string t;
@@ -114,23 +128,137 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         }
         std::fprintf(stderr, "[ncx] conv-cache: list n=%zu bytes=%zu parks=%d restores=%d evictions=%d expired=%d |%s\n", parked.size(), parked_bytes, n_parks, n_back, n_evict, n_expired, t.c_str());
     };
+    // ---- conversations on the SSD ----
+    ncx::Spill sp;
+    const ncx::SpillEntry* sp_keep = nullptr;  // being restored right now: do not evict
+    const size_t sp_min = (size_t)std::max(conv_min_tokens, (int)ncx::Spill::env("NCX_SPILL_MIN_TOKENS", 4096));  // below this, reading again is fast enough
+    double sp_rate = 0.5e9;  // bytes per second when writing, last measurement
+    size_t n_dsa = 0, n_gdp = 0;
+    for (const auto& l : e.L) { n_dsa += l.mixer == 2; n_gdp += l.mixer == 1; }
+    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type), row_b = 2 * kv_rb + (size_t)IDX_HD * 2;
+    const ncx::Spill::Copy sp_copy = [&](uint8_t* dev, uint64_t off, uint8_t* host, uint64_t n, bool to_dev) {  // at most one mapped chunk per call
+        while (n) {
+            const size_t k = std::min<uint64_t>(n, ncx::KvPool::CHUNK - off % ncx::KvPool::CHUNK);
+            if (to_dev) CK(cudaMemcpyAsync(dev + off, host, k, cudaMemcpyHostToDevice, e.st)); else CK(cudaMemcpyAsync(host, dev + off, k, cudaMemcpyDeviceToHost, e.st));
+            off += k; host += k; n -= k;
+        }
+    };
+    const ncx::Spill::Sync sp_sync = [&]() { CK(cudaStreamSynchronize(e.st)); };
+    if (const char* sd = std::getenv("NCX_SPILL_DIR"); conv_on && sd && *sd && !e.mtp.loaded && !e.kv_stream_on && !e.sm120_kv_planar && !e.sm120_idx_on) {
+        struct stat a {}, b {};
+        if (stat("/proc/self/exe", &a) == 0 && stat(model.c_str(), &b) == 0) {
+            const uint64_t f[] = {(uint64_t)a.st_size, (uint64_t)a.st_mtime, (uint64_t)b.st_size, (uint64_t)b.st_mtime, (uint64_t)e.kv_type, VOCAB, n_dsa, n_gdp, row_b, ncx_ckpt_layer_bytes()};
+            void *x = nullptr, *y = nullptr;
+            if (cudaMallocHost(&x, ncx::Spill::PIECE) == cudaSuccess && cudaMallocHost(&y, ncx::Spill::PIECE) == cudaSuccess && ((uintptr_t)x | (uintptr_t)y) % ncx::Spill::PAGE == 0) {
+                sp.buf[0] = (uint8_t*)x; sp.buf[1] = (uint8_t*)y;
+                if (sp.open(sd, ncx::Spill::sum(f, sizeof f, ncx::Spill::sum(model.data(), model.size())), park_id)) std::signal(SIGTERM, [](int) { ncx_term = 1; });
+            }
+        }
+        if (!sp.on()) std::fprintf(stderr, "[spill] off\n");
+    }
+    auto sp_report = [&]() {  // like report(), on its own line (/metrics conversation_cache.ssd)
+        if (!sp.on()) return;
+        std::string t;
+        for (auto& p : sp.list) {
+            char b[256];
+            std::snprintf(b, sizeof b, " %d,%.96s,%d,%zu,%.0f,%.0f,%.0f,%.0f", p->id, p->owner.c_str(), p->prio, p->toks.size(), p->disk() / 1048576.0, p->last, p->hold_s, sp.keep_s);
+            t += b;
+        }
+        std::fprintf(stderr, "[ncx] conv-spill: list n=%zu bytes=%llu budget=%llu writes=%d restores=%d evictions=%d expired=%d |%s\n", sp.list.size(), (unsigned long long)sp.bytes,
+                     (unsigned long long)sp.quota, sp.n_write, sp.n_back, sp.n_evict, sp.n_expired, t.c_str());
+    };
+    auto sp_sigs = [](const ncx::SpillEntry& x, size_t n) { std::vector<NcxImgSig> v; for (size_t i = 0; i < n; ++i) v.push_back(NcxImgSig{x.imgs[i].hash, x.imgs[i].bytes, (int)x.imgs[i].n_tokens}); return v; };
+    // rows [0, rows) of all DSA layers of the bound slot; the file holds `len` rows of kc, vc, ikc per layer
+    auto sp_rows = [&](size_t len, size_t rows, std::vector<ncx::SpillPart>& v) {
+        uint64_t off = 0;
+        for (auto& l : e.L) if (l.mixer == 2) {
+            const std::pair<uint8_t*, size_t> part[] = {{(uint8_t*)l.dsa.kc, kv_rb}, {(uint8_t*)l.dsa.vc, kv_rb}, {(uint8_t*)l.dsa.ikc, (size_t)IDX_HD * 2}};
+            for (auto& x : part) { ncx::SpillPart p; p.off = off; p.n = rows * x.second; p.dev = x.first; v.push_back(p); off += len * x.second; }
+        }
+    };
+    // write a conversation from the bound slot (host_kv == nullptr) or from host RAM to the SSD; true = it is there afterwards
+    auto spill = [&](const std::vector<int>& toks, size_t len, const std::vector<NcxImgSig>& im, const std::vector<NcxCkpt>& all, const std::vector<uint8_t>* host_kv,
+                     const std::string& owner, int prio, int prompt_len, double hold_s, double last) -> bool {
+        const double w = (double)std::time(nullptr), seen = w - (now_s() - last);
+        if (!sp.on() || len < sp_min || (sp.keep_s > 0 && w - seen >= sp.keep_s)) return false;
+        for (size_t i = 0; i < sp.list.size();) {
+            ncx::SpillEntry& x = *sp.list[i];
+            const size_t n = x.toks.size(), pl = (size_t)std::max(0, x.prompt_len);
+            const std::vector<NcxImgSig> xi = sp_sigs(x, x.imgs.size());
+            const bool match = ncx_imgs_match_live(xi, im);
+            if (match && n >= len && xi.size() == im.size() && ncx_lcp(x.toks, toks, len) == len) {
+                x.owner = owner; x.prio = prio; x.hold_s = hold_s;
+                if (seen > x.last) sp.touch(x, seen);
+                sp_report();
+                return true;
+            }
+            if (&x != sp_keep && match && ((n < len && ncx_lcp(x.toks, toks, n) == n) || (pl > 0 && pl < len && ncx_lcp(x.toks, toks, pl) == pl))) sp.drop(i); else ++i;
+        }
+        std::vector<const NcxCkpt*> ck;
+        NcxCkpt end;
+        for (auto& k : all) if (k.toks.size() >= 16 && k.toks.size() <= len) ck.push_back(&k);
+        std::sort(ck.begin(), ck.end(), [](const NcxCkpt* a, const NcxCkpt* b) { return a->toks.size() > b->toks.size(); });
+        if (ck.empty() || ck[0]->toks.size() != len) {
+            if (host_kv) return false;
+            end.toks.assign(toks.begin(), toks.begin() + (long)len);
+            end.imgs = im;
+            ncx_ckpt_save(e, end);
+            ck.insert(ck.begin(), &end);
+        }
+        if (ck.size() > 5) ck.resize(5);
+        std::unique_ptr<ncx::SpillEntry> x(new ncx::SpillEntry());
+        x->toks.assign(toks.begin(), toks.begin() + (long)len);
+        for (auto& i : im) x->imgs.push_back({i.hash, i.bytes, (uint64_t)i.n_tokens});
+        x->owner = owner; x->prio = prio; x->hold_s = hold_s; x->last = seen;
+        x->prompt_len = prompt_len > 0 && (size_t)prompt_len <= len ? prompt_len : (int)len;
+        std::vector<ncx::SpillPart> parts;
+        uint64_t off = (uint64_t)len * row_b * n_dsa;
+        if (host_kv) {
+            if (host_kv->size() != off) return false;
+            ncx::SpillPart p; p.n = off; p.host = const_cast<uint8_t*>(host_kv->data()); parts.push_back(p);
+        } else sp_rows(len, len, parts);
+        for (auto* k : ck) {
+            x->cks.push_back({k->toks.size(), k->imgs.size(), off, k->blob.size()});
+            ncx::SpillPart p; p.off = off; p.n = k->blob.size(); p.host = const_cast<uint8_t*>(k->blob.data()); parts.push_back(p);
+            off += k->blob.size();
+        }
+        x->data_b = off;
+        x->id = ++park_id;
+        const double t = now_s();
+        const bool ok = sp.write(std::move(x), parts, sp_copy, sp_sync, w, sp_keep);
+        const double s = std::max(1e-3, now_s() - t);
+        if (ok) sp_rate = off / s;
+        std::fprintf(stderr, "[spill] conversation with %zu tokens %s (%.0f MiB, %.0f ms: GPU %.0f, checksum %.0f, disk %.0f), used %.1f/%.1f GiB\n", len, ok ? "written to the SSD" : "does not fit on the SSD", off / 1048576.0, s * 1e3,
+                     sp.ms[0], sp.ms[1], sp.ms[2], sp.bytes / 1073741824.0, sp.quota / 1073741824.0);
+        sp_report();
+        return ok;
+    };
+    auto spill_parked = [&](const Parked& p) { return spill(p.toks, p.toks.size(), p.imgs, p.ckpts, &p.dsa_kv, p.owner, p.prio, p.prompt_len, p.hold_s, p.last); };
+    auto spill_slot = [&](const Conv& c, const std::vector<NcxImgSig>& im) { return spill(c.live, (size_t)e.pos, im, c.cks, nullptr, c.owner, c.prio, c.prompt_len, c.hold_s, c.last); };
+    if (sp.on()) std::fprintf(stderr, "[spill] %s: %zu conversations, %.1f of %.1f GiB, kept for at most %.0f h\n", sp.dir.c_str(), sp.list.size(), sp.bytes / 1073741824.0, sp.quota / 1073741824.0, sp.keep_s / 3600);
+    sp_report();
     auto expire = [&]() {
         bool any = false;
-        for (size_t i = 0; i < parked.size();)
-            if (parked[i]->keep_s > 0 && now_s() - parked[i]->last >= parked[i]->keep_s) { unpark(i); ++n_expired; any = true; } else ++i;
+        for (size_t i = 0; i < parked.size();) {
+            const double over = parked[i]->keep_s > 0 ? now_s() - parked[i]->last - parked[i]->keep_s : -1;
+            if (over < 0 || (sp.on() && over < 600 && (reader || !dec.empty()))) { ++i; continue; }  // do not pause running answers for the write
+            spill_parked(*parked[i]);
+            unpark(i); ++n_expired; any = true;
+        }
         if (any) { malloc_trim(0); report(); }
+        if (sp.on() && sp.expire((double)std::time(nullptr))) sp_report();
     };
     // move an idle conversation to host RAM before its space is needed; false = it does not fit and would be lost
-    // leaving: the conversation leaves the slot -> keep only its 3 longest checkpoints (~28 MiB each), so more conversations fit
+    // leaving: the conversation leaves the slot -> keep only 3 checkpoints (~28 MiB each), so more conversations fit; up to 5 on the SSD
     auto park = [&](int s, const NcxParkedConv* protect, bool leaving = true) -> bool {
         e.slot_bind(s);
         Conv& c = cv[(size_t)s];
         if (!conv_on || e.pos < conv_min_tokens || c.live.size() < (size_t)e.pos) return true;
         const double nw = now_s();
-        if (c.keep_s > 0 && nw - c.last >= c.keep_s) return true;
         std::vector<NcxImgSig> im;
         const size_t len = (size_t)e.pos;
         if (!imgs_at(c, len, im)) return true;
+        if (c.keep_s > 0 && nw - c.last >= c.keep_s) { spill_slot(c, im); return true; }
         for (size_t i = 0; i < parked.size();) {
             const Parked& p = *parked[i];
             if (ncx_imgs_match_live(p.imgs, im) && p.toks.size() >= len && ncx_lcp(p.toks, c.live, len) == len && p.imgs.size() == im.size()) {
@@ -142,12 +270,15 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             const bool old = (p.toks.size() < len && ncx_lcp(p.toks, c.live, p.toks.size()) == p.toks.size()) || (pl > 0 && pl < len && ncx_lcp(p.toks, c.live, pl) == pl);
             if (&p != protect && old && ncx_imgs_match_live(p.imgs, im)) unpark(i); else ++i;
         }
-        if (leaving && c.cks.size() > 3) {
-            std::sort(c.cks.begin(), c.cks.end(), [](const NcxCkpt& a, const NcxCkpt& b) { return a.toks.size() > b.toks.size(); });
-            c.cks.resize(3);
+        std::vector<NcxCkpt> more;
+        if (leaving) {
+            thin(c.cks);
+            for (size_t i = 3; i < c.cks.size(); ++i) more.push_back(std::move(c.cks[i]));
+            if (c.cks.size() > 3) c.cks.resize(3);
         }
+        auto to_ssd = [&]() { for (auto& k : more) c.cks.push_back(std::move(k)); more.clear(); return spill_slot(c, im); };
         const size_t need = ncx_park_need_bytes(e, e.pos, c.live, im, c.cks);
-        if (need > conv_bytes) return false;
+        if (need > conv_bytes) return to_ssd();
         // Who gives way: expired hold time first, then the lower rank, then the older one. If none is worth less than this one, nothing is evicted
         using Worth = std::tuple<bool, int, double>;  // greater = worth less
         const Worth mine{nw - c.last >= c.hold_s, c.prio, -c.last};
@@ -163,10 +294,11 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             go.push_back(x.second);
         }
         if ((int)cnt >= std::max(1, conv_cache_slots) || left + need > conv_bytes) {
+            if (to_ssd()) return true;
             std::fprintf(stderr, "[batch] conversation with %zu tokens not parked: no room next to higher ranks or newer conversations\n", len);
             return false;
         }
-        for (int id : go) for (size_t i = 0; i < parked.size(); ++i) if (parked[i]->id == id) { unpark(i); ++n_evict; break; }
+        for (int id : go) for (size_t i = 0; i < parked.size(); ++i) if (parked[i]->id == id) { spill_parked(*parked[i]); unpark(i); ++n_evict; break; }
         const double t = now_s();
         std::unique_ptr<Parked> p(new Parked());
         p->owner = c.owner; p->prio = c.prio; p->hold_s = c.hold_s; p->keep_s = c.keep_s; p->last = c.last; p->id = ++park_id;
@@ -266,6 +398,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
     };
     auto pos_sync = [&]() { e.slotmem[(size_t)e.slot_cur].pos = e.pos; };
 
+    bool again = false;  // the file was unusable: run the same request again at once without it
     // starts a request; false = no room right now, try again later
     auto start = [&](Pend& P) -> bool {
         auto err = [&](const std::string& s) { std::printf("ERR %s\n", s.c_str()); std::fflush(stdout); return true; };
@@ -341,6 +474,13 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
                 for (int s = 0; s < N; ++s) if (cv[(size_t)s].busy == (pass == 1)) for (auto& k : cv[(size_t)s].cks) if (fits(k, best)) { best = k.toks.size(); src = s; ck = &k; }
             for (auto& p : parked) for (auto& k : p->ckpts) if (fits(k, best)) { best = k.toks.size(); src = -1; pk = p.get(); ck = &k; }
         }
+        ncx::SpillEntry* se = nullptr;  // from the SSD only if it gives clearly more than what is already here
+        const size_t near = best + 2048;
+        if (prefix_cache && sp.on()) for (auto& x : sp.list) for (auto& k : x->cks)
+            if (k.len > std::max(near, best) && k.len < j.ids.size() && ncx_lcp(x->toks, j.ids, k.len) == k.len && ncx_imgs_prefix_match(sp_sigs(*x, k.n_img), ih, ib)) { best = k.len; se = x.get(); }
+        if (se) { src = -1; pk = nullptr; ck = nullptr; }
+        struct Keep { const ncx::SpillEntry*& p; ~Keep() { p = nullptr; } } keep_file{sp_keep};
+        sp_keep = se;
         int idle = 0, victim = -1;
         for (int s = 0; s < N; ++s) {
             const Conv& c = cv[(size_t)s];
@@ -378,24 +518,56 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         // ---- new pictures ----
         std::vector<NcxImgSig> new_imgs;
         if (ck) new_imgs = ck->imgs;
+        if (se) for (auto& k : se->cks) if (k.len == best) new_imgs = sp_sigs(*se, k.n_img);
         std::vector<uint16_t> emb_all;
         size_t n_new = 0, n10 = 0;
         vis_wait = false; vis_a = dst; vis_b = src; vis_p = pk;
+        bool gone = false;
+        auto stopped = [&]() -> bool {  // the client is gone: do not finish the picture (#11394). The line stays queued for the main loop
+            std::lock_guard<std::mutex> lk(q.mu);
+            const std::string b = "BSTOP " + std::to_string(j.lane);
+            for (auto& l : q.cmds) if (l == "STOP" || (j.bgen && l == b)) return gone = true;
+            return false;
+        };
         for (size_t k = new_imgs.size(); k < images.size(); ++k) {
+            const auto hit = ih[k] && ib[k] ? std::find_if(img_cache.begin(), img_cache.end(), [&](const ImgEmb& c) { return c.h == ih[k] && c.b == ib[k]; }) : img_cache.end();
+            if (hit != img_cache.end()) {
+                hit->used = ++clock;
+                n_new += (size_t)hit->n;
+                emb_all.insert(emb_all.end(), hit->emb.begin(), hit->emb.end());
+                new_imgs.push_back(NcxImgSig{ih[k], ib[k], hit->n});
+                continue;
+            }
             std::vector<float> chw; std::vector<uint16_t> emb; std::string verr;
             int h = 0, wd = 0, gh = 0, gw = 0;
             bool ok = false;
-            try { ok = ncx_load_image_rgb(images[k], 0, 0, chw, &h, &wd) && vis->encode(chw.data(), h, wd, emb, gh, gw, verr); }
+            try { ok = ncx_load_image_rgb(images[k], 0, 0, chw, &h, &wd) && !stopped() && vis->encode(chw.data(), h, wd, emb, gh, gw, verr, stopped); }
             catch (const std::exception& ex) { verr = ex.what(); }
-            if (!ok) vis->trim();
+            if (!ok) { (void)cudaGetLastError(); vis->release_scratch(); }  // #11586: no GPU error left behind
+            if (!ok && gone) {
+                done_line(j, 0, 0, j.bgen ? "cancel" : "stopped");
+                if (j.bgen) std::printf("BADM %d 0\n", j.lane);
+                std::fflush(stdout);
+                return true;
+            }
             if (!ok && vis_wait) return false;
             if (!ok) return err("image_failed " + verr);
             n_new += (size_t)gh * gw;
             emb_all.insert(emb_all.end(), emb.begin(), emb.end());
             new_imgs.push_back(NcxImgSig{ih[k], ib[k], gh * gw});
+            const size_t eb = emb.size() * sizeof(uint16_t), most = (size_t)64 << 20;
+            if (ih[k] && ib[k] && eb <= most) {
+                while (!img_cache.empty() && (img_cache.size() >= 16 || img_cache_bytes + eb > most)) {
+                    const auto v = std::min_element(img_cache.begin(), img_cache.end(), [](const ImgEmb& x, const ImgEmb& y) { return x.used < y.used; });
+                    img_cache_bytes -= v->emb.size() * sizeof(uint16_t);
+                    img_cache.erase(v);
+                }
+                img_cache.push_back(ImgEmb{ih[k], ib[k], ++clock, gh * gw, std::move(emb)});
+                img_cache_bytes += eb;
+            }
         }
         if (!images.empty()) {
-            vis->trim();
+            vis->release_scratch();
             for (size_t i = best; i < j.ids.size(); ++i) n10 += (j.ids[i] == 10);
             if (n10 != n_new) return err("image_token_count " + std::to_string(n10) + " placeholders vs " + std::to_string(n_new) + " image tokens");
             e.img_emb.swap(emb_all);
@@ -409,7 +581,44 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         if (e.pp_on) e.pp_end();
         Conv& c = cv[(size_t)dst];
         e.slot_bind(dst);
-        if (pk) {
+        if (se) {
+            const double t = now_s();
+            std::vector<ncx::SpillPart> want;
+            std::vector<NcxCkpt> got;
+            bool ok = true;
+            uint64_t b = 0;
+            e.slot_zero();
+            c.cks.clear();
+            sp_rows(se->toks.size(), best, want);
+            for (auto& k : se->cks) {
+                ok = ok && k.bytes == ncx_ckpt_layer_bytes() * n_gdp && k.off >= se->toks.size() * row_b * n_dsa;
+                if (k.len > best || (int)got.size() >= max_ckpts) continue;
+                NcxCkpt n;
+                n.toks.assign(se->toks.begin(), se->toks.begin() + (long)k.len);
+                n.imgs = sp_sigs(*se, k.n_img);
+                n.blob.resize(k.bytes);
+                n.used = ++clock;
+                ncx::SpillPart p; p.off = k.off; p.n = k.bytes; p.host = n.blob.data();
+                want.push_back(p);
+                got.push_back(std::move(n));
+            }
+            ok = ok && !got.empty() && got[0].toks.size() == best && sp.read(*se, want, sp_copy, sp_sync);
+            if (!ok) {
+                std::fprintf(stderr, "[spill] %s is damaged: deleted, the conversation is read again\n", se->file.c_str());
+                for (size_t i = 0; i < sp.list.size(); ++i) if (sp.list[i].get() == se) { sp.drop(i); break; }
+                wipe(dst);
+                sp_report();
+                again = true;
+                return false;
+            }
+            for (auto& p : want) b += p.n;
+            ncx_ckpt_restore(e, got[0]);
+            c.cks = std::move(got);
+            sp.touch(*se, (double)std::time(nullptr));  // the file stays until a newer version replaces it, so it survives a crash
+            ++sp.n_back;
+            std::fprintf(stderr, "[spill] conversation with %zu tokens restored from the SSD (%.0f MiB, %.0f ms: GPU %.0f, checksum %.0f, disk %.0f)\n", best, b / 1048576.0, (now_s() - t) * 1e3, sp.ms[0], sp.ms[1], sp.ms[2]);
+            sp_report();
+        } else if (pk) {
             const double t = now_s();
             size_t b = 0;
             pk->used = ++clock;
@@ -572,14 +781,14 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             if (!reader && dec.empty() && (ctlq.empty() || blocked)) {
                 auto ready = [&]() { return !q.cmds.empty() || q.eof; };
                 const bool back = surplus() > 0;
-                if (parked.empty() && !e.kvpool.lent) q.cv.wait(lk, ready);
+                if (parked.empty() && !e.kvpool.lent && !sp.on()) q.cv.wait(lk, ready);
                 else q.cv.wait_for(lk, std::chrono::milliseconds(back ? (int)std::min(2000.0, std::max(1.0, (next_take - now_s()) * 1e3)) : 2000), ready);
             }
             in.swap(q.cmds);
             if (in.empty() && q.eof) break;
         }
-        expire();
-        bool quit = false;
+        bool quit = ncx_term != 0;
+        if (!quit) expire();
         for (auto& ln : in) {
             if (ln == "QUIT" || ln == "EXIT") { quit = true; break; }
             if (ln == "STOP") {
@@ -606,6 +815,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             } else if (ln.rfind("BFORGET ", 0) == 0) {
                 const int id = std::atoi(ln.c_str() + 8);
                 for (size_t i = 0; i < parked.size(); ++i) if (parked[i]->id == id) { unpark(i); malloc_trim(0); report(); break; }
+                for (size_t i = 0; i < sp.list.size(); ++i) if (sp.list[i]->id == id) { sp.drop(i); sp_report(); break; }
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("BGEN ", 0) == 0) { const double t = now_s(); ctlq.push_back(Pend{ln, false, t, t}); }
         }
         if (quit) break;
@@ -616,6 +826,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         if (!reader && !ctlq.empty() && !blocked) {
             if (ctlq.front().line.rfind("BDROP ", 0) == 0) { drop(std::atoi(ctlq.front().line.c_str() + 6)); ctlq.pop_front(); }
             else if (start(ctlq.front())) ctlq.pop_front();
+            else if (again) again = false;
             else { blocked = true; std::fprintf(stderr, "[batch] request waits: slots or context pool in use (%zu running, %zu chunks free)\n", dec.size(), e.kvpool.free_.size()); }
         }
         if (blocked && !ctlq.empty() && now_s() - ctlq.front().beat > 5.0) {  // keep-alive for the waiting request
@@ -627,5 +838,28 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         if (!dec.empty()) { const double t = now_s(); dec_step(); owe -= now_s() - t; }
     }
     ncx_vision_room = nullptr;
+    if (sp.on()) {  // survive a restart: the most valuable first, as long as the time allows
+        const double t0 = now_s(), most = ncx::Spill::env("NCX_SPILL_QUIT_S", 8);
+        if (e.pp_on) e.pp_end();
+        std::vector<std::tuple<int, double, int, bool>> all;  // rank, -last use, index, is in a slot
+        for (int i = 0; i < N; ++i) { if (cv[(size_t)i].busy) cv[(size_t)i].last = t0; all.emplace_back(cv[(size_t)i].prio, -cv[(size_t)i].last, i, true); }
+        for (size_t i = 0; i < parked.size(); ++i) all.emplace_back(parked[i]->prio, -parked[i]->last, (int)i, false);
+        std::sort(all.begin(), all.end());
+        int n = 0, miss = 0;
+        for (auto& x : all) {
+            const size_t i = (size_t)std::get<2>(x);
+            bool ok = false;
+            size_t len = 0;
+            if (std::get<3>(x)) { e.slot_bind((int)i); len = std::min((size_t)e.pos, cv[i].live.size()) == (size_t)e.pos ? (size_t)e.pos : 0; } else len = parked[i]->toks.size();
+            if (len < sp_min) continue;
+            if (now_s() - t0 + (len * row_b * n_dsa + 5 * ncx_ckpt_layer_bytes() * n_gdp) / sp_rate <= most) {
+                std::vector<NcxImgSig> im;
+                ok = std::get<3>(x) ? imgs_at(cv[i], len, im) && spill_slot(cv[i], im) : spill_parked(*parked[i]);
+            }
+            ++(ok ? n : miss);
+        }
+        std::fprintf(stderr, "[spill] saved %d conversations on exit, %d not (%.1f s)\n", n, miss, now_s() - t0);
+        sp.close();
+    }
     return 0;
 }

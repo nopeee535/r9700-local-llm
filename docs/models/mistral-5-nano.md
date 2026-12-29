@@ -1,12 +1,56 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B)
 
-Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup).
+Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd).
 
 **Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
 
+## Update 29 December 2026: Strata v0.2.45 and conversations on the SSD
+
+Engine 0.1.97 with [my patch](../../strata/nemochonk-batching/README.md), same setup as [below](#batching-my-daily-setup), 210 W.
+
+### Coming back to a long chat
+
+I now keep conversations for 48 hours on an NVMe SSD, 20 GiB at most. Time until the answer to a short follow-up question was there:
+
+| Conversation | Size | Read again | From the SSD |
+|---|---|---|---|
+| 28K tokens | 252 MiB | 18 s | 0.2–1.8 s |
+| 67K tokens | 489 MiB | 39 s | 0.3–2.1 s |
+| 185K tokens | 1,265 MiB | 131 s | 0.9–2.6 s |
+
+- The slower values are from the first request after an engine restart. Part of the faster ones came from the file cache of the Proxmox host, because the container's disk is a loop device.
+- **Writing 185K tokens** mostly took 0.3–0.6 s, in single cases up to 3.1 s. An answer running next to it paused for 0.4 s while writing and 0.9 s while reading.
+- **Checked:** same answer to a test question as from the slot, engine restart, `kill -9` (files stay, the part in RAM is lost), one flipped bit in every file (all found, read again), quota with ranks, expiry after 3 minutes, a chat with a picture. An 8-minute load test gave 125 correct answers and none wrong.
+- **Not checked:** the full 48 hours and a completely full 20 GiB.
+- The RAM use of the engine did not change measurably.
+
+### Speed compared with v0.2.44
+
+| | v0.2.44 | v0.2.45 |
+|---|---|---|
+| 1 request | 84–86 t/s | 79–86 t/s |
+| 2 / 3 / 4 requests in total | 124–132 / 160–163 / 169–185 t/s | 127–131 / 149–170 / 171–189 t/s |
+| Reading 67K | 1,728 t/s | 1,704 t/s |
+| Reading 315K | 1,086 t/s | 978 t/s |
+
+- **Not faster for me**, and about 10 % slower at 315K. I have not found the cause. One run per reading value.
+- Repeated pictures are remembered: 1.5 instead of 4.7 s.
+
+### Faster prompt reading on RDNA4: three open pull requests
+
+[#12289](https://github.com/Niko1221/Strata/pull/12289), [#12291](https://github.com/Niko1221/Strata/pull/12291) and [#12292](https://github.com/Niko1221/Strata/pull/12292) add new kernels for RDNA4. Their author measured up to +64 % on an RX 9060 XT. All three together in one build of mine, switched on and off, one run each:
+
+| Prompt | Off | On | |
+|---|---|---|---|
+| 18K | 1,775 t/s | 1,991 t/s | +12 % |
+| 72K | 1,717 t/s | 1,923 t/s | +12 % |
+| 315K | 981 t/s | 1,047 t/s | +7 % |
+
+Writing did not change (85–86 t/s with one request, 192 with four). I suspect the slow PCIe link: during the 72K prompt, 126 GiB of experts went over it in 37 s. I do not use these patches yet.
+
 ## Batching: my daily setup
 
-27 December 2026. Strata v0.2.44 (engine 0.1.96) with [this patch](../../strata/nemochonk-batching/README.md), `IQ2_S`, KV `q8_0`, vision on the card, 210 W, 4 slots of up to 512K each. The container has 6 performance cores, `NCX_CPU_EXPERTS=6`. Total t/s for short prompts, range over several runs:
+27 December 2026. Strata v0.2.44 (engine 0.1.96) with [this patch](https://github.com/nopeee535/r9700-local-llm/tree/fce74a0/strata/nemochonk-batching), `IQ2_S`, KV `q8_0`, vision on the card, 210 W, 4 slots of up to 512K each. The container has 6 performance cores, `NCX_CPU_EXPERTS=6`. Total t/s for short prompts, range over several runs:
 
 | Shared context pool, `--ram-gib` | 1 | 2 | 3 | 4 requests |
 |---|---|---|---|---|
@@ -23,7 +67,7 @@ Mixture of experts, 95.2B parameters in total and 6.7B active, text and image in
 - **RAM:** 9.8 GiB are fixed for the experts that are not on the card. The rest grew from 2.4 to 4.8 GiB within half an hour of tests. With the hold and keep times in the patch it shrinks again after conversations expire.
 - My host has only about 7 GiB of RAM left while this runs, so I cannot start another large VM next to it.
 
-**Compiler trap:** a build with ROCm 7.10 produced garbage even from the unpatched v0.2.44 source. With ROCm 7.14.1, which the official package uses, everything is fine. Read the text after your own build. Two runs with identical tokens prove nothing if both are garbage.
+**Compiler trap:** a build with ROCm 7.10 produced garbage even from the unpatched v0.2.44 source. With ROCm 7.14.1, which the official 0.1.96 package uses, everything is fine. Read the text after your own build. Two runs with identical tokens prove nothing if both are garbage.
 
 ## Update 25 December 2026: Strata v0.2.42
 
@@ -98,7 +142,7 @@ Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden 
 
 ### Batching: an experiment
 
-**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.44 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
+**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.45 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
 
 Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
 
