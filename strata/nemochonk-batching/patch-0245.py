@@ -18,8 +18,17 @@ patch("ncx_main.cu", [
     struct BLayer { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* s = nullptr; void *kc = nullptr, *vc = nullptr; bf16* ikc = nullptr; };
     struct SlotMem { std::vector<BLayer> l; std::vector<ncx::KvPoolBuf> buf; int pos = 0, rows = 0; };
     int kv_slots = 1, kv_pool_tokens = 0, slot_cur = -1, bn = 0;
+    const bool spec_exact = !std::getenv("NCX_SPEC_EXACT") || std::atoi(std::getenv("NCX_SPEC_EXACT")) != 0;  // compute the verify window bit-identical to single steps
+    std::vector<uint8_t*> gdp_snap;
+    void gdp_window(Layer& l, int T, bool skip_wo);
+    void gdp_rewind(int slot, int r0, int T, int n);
+    void gdp_step(size_t li, int slot, const bf16* in, bf16* out, int T);
+    void gdp_batch(size_t li, const bf16* in, int T);
+    void gdp_snap_copy(size_t li, int slot, bool save);
+    bool gdp_snap_alloc();
     std::vector<SlotMem> slotmem;
-    std::vector<int> brow;
+    std::vector<int> brow, boff;
+    bool bwin = false;
     ncx::KvPool kvpool;
     bool slots_alloc();
     void slot_bind(int s);
@@ -30,7 +39,7 @@ patch("ncx_main.cu", [
     void slot_shrink(int s, int rows);
     void kv_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind);
     void slot_fork_kv(int from, int to, int rows);
-    void forward_batch(const int* ids, const int* slots, int T);
+    void forward_batch(const int* ids, const int* slots, int T, bool window = false);
     void run_dsa_batch(size_t li, int T);
 """),
  ("        if (kv_stream_on) {\n            // Only the compact", """        if (kv_slots > 1) state += kv_full_bytes / max_ctx * std::max(max_ctx, kv_pool_tokens) +
@@ -42,18 +51,16 @@ patch("ncx_main.cu", [
  ("void Engine::run_gdp(Layer& l, int T, bool skip_wo) {", '#include "ncx_batch_engine.inc"\nvoid Engine::run_gdp(Layer& l, int T, bool skip_wo) {'),
  ("    const bool rec_commit = record_hist && T <= HIST_SLOTS", """    if (bn) {
         const size_t li = (size_t)(&l - L.data());
-        run_in(d_gdp_fused);
-        for (int r = 0; r < T; ++r) {
-            const BLayer& b = slotmem[(size_t)brow[(size_t)r]].l[li];
-            ncx::launch_gdp_fused(d_gdp_fused + (size_t)r * GDP_FUSED, 1, b.q, g.conv_w, b.k, g.conv_w + (size_t)DQ * 4, b.v, g.conv_w + (size_t)(DQ + DK) * 4,
-                                  g.A_log, g.dt_bias, b.s, g.o_norm, d_gdp_onorm + (size_t)r * DG, GDP_HEADS, -1e30f, EPS, nullptr, nullptr, nullptr, nullptr, st);
-        }
+        bf16* in = bwin ? g.ver_fused : d_gdp_fused;
+        run_in(in);
+        gdp_batch(li, in, T);
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
+    if (kv_slots > 1 && record_hist && spec_exact && g.ver_fused) { run_in(g.ver_fused); gdp_window(l, T, skip_wo); return; }
     const bool rec_commit = record_hist && T <= HIST_SLOTS"""),
- ("        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)", "        else if (bn) run_dsa_batch((size_t)(&l - L.data()), T);\n        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)"),
+ ("        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)", "        else if (bn || (kv_slots > 1 && record_hist && spec_exact)) run_dsa_batch((size_t)(&l - L.data()), T);\n        else run_dsa(l.dsa, pos, T, true);\n        if (rd_wait)"),
  ("    pos += T;\n    if (tl_on", "    if (!bn) pos += T;\n    if (tl_on"),
  ('#include "ncx_serve.inc"\n', '#include "ncx_serve.inc"\n#include "ncx_serve_batch.inc"\n'),
  ('        else if (a == "--tmax")', '        else if (a == "--parallel" || a == "--slots" || a == "--batch") par_arg = std::atoi(nx().c_str());\n        else if (a == "--kv-pool-tokens") pool_tok_arg = std::atoi(nx().c_str());\n        else if (a == "--tmax")'),
@@ -64,13 +71,18 @@ patch("ncx_main.cu", [
         e.kv_pool_tokens = pool_tok_arg > 0 ? pool_tok_arg : ctx;
         e.kv_resident_arg = e.kv_grow_arg = 0;  // the context comes from the shared pool (otherwise --kv-resident can switch itself on from 128K, depending on free RAM)
         e.use_graph = false;  // recorded graphs keep the pointers of one slot
-        spec_arg = 0;
-        if (!dmtp_path.empty()) { std::fprintf(stderr, "[batch] --parallel runs without a drafter: --dmtp5 is not loaded\\n"); dmtp_path.clear(); }
     }
     if (kv_arg_set) {"""),
  ("        return run_serve_ncx(e, tmax, prefix_cache_arg != 0,", """        if (e.kv_slots > 1) return run_serve_ncx_batch(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                                                        conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, model);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0,"""),
+])
+# Drafter: its graphs belong to no slot (ncx_serve_batch.inc copies the state), so they can stay on
+patch("ncx_dmtp.inc", [
+ ("    else m.mtp_graphs_on = use_graph && acfg.graphs", "    else m.mtp_graphs_on = (use_graph || kv_slots > 1) && acfg.graphs"),
+])
+patch("ncx_spec2.inc", [
+ ("    if (K > 0) ncx::launch_gdp_commit(", "    if (K > 0 && e.kv_slots > 1 && e.spec_exact) e.gdp_rewind(e.slot_cur, 0, K + 1, n_acc + 1);\n    else if (K > 0) ncx::launch_gdp_commit("),
 ])
 # Vision encoder: asks before growing its scratch (Strata frees it itself since 0.2.45: release_scratch)
 patch("ncx_vision.hpp", [
@@ -104,6 +116,9 @@ patch(Path(sys.argv[1]) / "terminal/serve/server.py", [
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0"""),
  ("slot = self.pick_slot(prompt, patience_until=patience)", "slot = self.pick_slot(prompt, patience_until=patience, want=want)"),
+ # /metrics requests[].slot: which slot the hit rate belongs to
+ ("            self.last = {**self.last, \"finish\": f[3],\n", "            self.last = {**self.last, \"finish\": f[3], \"slot\": int(f[1]) if f[1].isdigit() else None,\n"),
+ ("                                \"drafts_accepted\": last.get(\"drafts_accepted\"),\n", "                                \"drafts_accepted\": last.get(\"drafts_accepted\"), \"slot\": last.get(\"slot\"),\n"),
  ("if self.pick_slot(prompt, patience_until=patience) is None:", "if self.pick_slot(prompt, patience_until=patience, want=want) is None:", 2),
  # tool_choice "none": 0.2.45 keeps the tools in the prompt and bans the call opener through logit_bias. strata-nemochonk has no logit_bias, so the call
  # ends up as raw text ([TOOL_CALLS]name[ARGS]...) in the answer. Hide the tools instead, as up to 0.2.44.

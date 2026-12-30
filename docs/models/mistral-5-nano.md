@@ -1,8 +1,65 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B)
 
-Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd).
+Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd), since 30 December [the drafter runs with several slots](#update-30-december-2026-the-drafter-with-up-to-three-writers).
 
 **Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
+
+## Update 30 December 2026: the drafter with up to three writers
+
+Same version (v0.2.45, engine 0.1.97) with a new [patch](../../strata/nemochonk-batching/README.md), 210 W, temperature 1.0, German prompts. The DMTP-5 drafter and prompt lookup (drafts copied from earlier text) now work with four slots.
+
+### One request
+
+| t/s | Code | Prose | Editing code | Thinking |
+|---|---|---|---|---|
+| Official engine, 1 slot, no drafts | 88 | 88 | 87 | 89 |
+| Official engine, prompt lookup only | 91 | 89 | 225 | 92 |
+| Official engine, drafter, 64 of its experts on the card (0.36 GiB) | 99 | 96 | 220 | 108 |
+| Official engine, drafter, 512 of its experts on the card (1.08 GiB) | 122 | 103 | 219 | 117 |
+| **My patch, 4 slots, drafter with 512 (my setup)** | 116–121 | 97–106 | about 200 | about 115 |
+
+- **The drafter now helps with prose too.** With v0.2.42 and v0.2.44 it [hurt in some runs](#update-25-december-2026-strata-v0242).
+- **Prompt lookup is free.** It needs no VRAM and makes the model 2.5 times as fast when it returns a file with small changes. In the official engine it is on unless you set `--spec 0`.
+- **Long chats gain as well:** 86–95 instead of about 62 t/s with 250K tokens of history.
+- All four slots are equally fast.
+
+### Several requests
+
+Total t/s for 2 / 3 / 4 requests writing at the same time, mean of two runs. "Mixed" is one request of each kind. `--vram-gib` limits what the engine may use, so a larger value means more experts on the card.
+
+| Setup | Code | Prose | Editing code | Mixed |
+|---|---|---|---|---|
+| 29.96 GiB, no drafts | 128 / 131 / 162 | 126 / 142 / 156 | 131 / 159 / 186 | 120 / 124 / 136 |
+| 29.96 GiB, drafts for all | 124 / 148 / 157 | 128 / 144 / 148 | 168 / 181 / 182 | 119 / 142 / 150 |
+| 29.96 GiB, prompt lookup only | 123 / 126 / 155 | 129 / 146 / 157 | 153 / 163 / 184 | 122 / 142 / 154 |
+| 29.96 GiB, drafts for up to 3 | 120 / 146 / 163 | 129 / 137 / 153 | 184 / 193 / 182 | 126 / 152 / 146 |
+| **30.66 GiB, drafts for up to 3 (my setup)** | 145 / 176 / 200 | 141 / 176 / 201 | 235 / 192 / 208 | 138 / 200 / 173 |
+| 31.1 GiB, drafts for up to 3 | 156 / 178 / 202 | 141 / 175 / 194 | 213 / 256 / 210 | 143 / 223 / 189 |
+
+- **More experts on the card helped most, not the drafts.** 0.7 GiB more (9,887 instead of 9,539 of 14,336 experts) gave mostly 15–30 % with several requests, and next to nothing with one.
+- **Drafts pay off for editing and mixed work.** For plain code and prose with several writers the effect is within the noise. With four writers there is nothing left to gain, so I stop at three.
+- **Two runs per value.** Differences below 10–15 % mean little.
+
+### What limits the VRAM
+
+- **31.86 GiB is too much:** the first prompt failed with `cudaMalloc 72.00 MiB failed`, and the request hung without an error.
+- **31.1 GiB works, but pictures wait.** Speech recognition (about 3 GiB) and the vision encoder (1.4 GiB) both [borrow from the context pool](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026) of 4.7 GiB. With less free VRAM the pool cannot serve both, and one picture waited 147 s until the transcript was done. At 30.66 GiB, pictures next to a transcript took 2–17 s.
+- **`--ram-gib` had to grow to 10.5**, because the drafter takes VRAM from the experts. With 9.5 the engine read from disk and prose fell from 100 to 65 t/s. Check `read_bytes` in `/proc/<pid>/io`.
+- The engine peaked at 15.9 GiB of RAM under load. I raised the hard limit to `MemoryMax=17500M`.
+
+### Drafts change the answers in the official engine
+
+Drafts should only change the speed. On this card they also change the text: with the official 0.1.97 binary at temperature 0, **6 of 6 answers with the drafter differed** from those without it. CPU experts were off (`NCX_CPU_EXPERTS=0`), because with them two runs differ anyway.
+
+The cause is the step that checks several tokens at once in the recurrent layers. It does not compute exactly what single steps compute. My patch uses the kernel of the single step instead: 20 of 20 answers were identical, also next to other conversations. This costs about 3 %, and about 9 % at 90K. `NCX_SPEC_EXACT=0` switches it off.
+
+I have not tested whether the difference makes answers worse. It may be harmless rounding. Only tested on gfx1201.
+
+### Checks
+
+- **Load test, 4 minutes:** 59 code words and 7 pictures, none wrong.
+- **Two hours of audio** transcribed in 206 s, next to three writing chats and 13 pictures: no errors, at least 284 MiB of VRAM free.
+- **Not solved:** a very long running chat, a transcript and a picture together can still make the picture wait.
 
 ## Update 29 December 2026: Strata v0.2.45 and conversations on the SSD
 
@@ -49,6 +106,8 @@ I now keep conversations for 48 hours on an NVMe SSD, 20 GiB at most. Time until
 Writing did not change (85–86 t/s with one request, 192 with four). I suspect the slow PCIe link: during the 72K prompt, 126 GiB of experts went over it in 37 s. I do not use these patches yet.
 
 ## Batching: my daily setup
+
+**Updated on 30 December:** same setup, now [with the drafter](#update-30-december-2026-the-drafter-with-up-to-three-writers). The numbers below are without it.
 
 27 December 2026. Strata v0.2.44 (engine 0.1.96) with [this patch](https://github.com/nopeee535/r9700-local-llm/tree/fce74a0/strata/nemochonk-batching), `IQ2_S`, KV `q8_0`, vision on the card, 210 W, 4 slots of up to 512K each. The container has 6 performance cores, `NCX_CPU_EXPERTS=6`. Total t/s for short prompts, range over several runs:
 
@@ -223,10 +282,10 @@ MemoryMax=14G
 MemorySwapMax=0
 ```
 
-With these limits the container used 12–14 GB. With batching and the larger pool I use `--ram-gib 9.5` and `MemoryMax=16G`. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
+With these limits the container used 12–14 GB. With batching, the larger pool and the drafter I use `--ram-gib 10.5` and `MemoryMax=17500M`. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
 
 ## Why I switched from Muse Glimmer
 
-Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 144–191 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
+Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 173–208 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
 
-The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs 14–15 GiB of system RAM. Speech recognition and text-to-speech only fit next to it because the engine [lends VRAM](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026) from its context pool. Muse Glimmer remains my way back.
+The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs up to 16 GiB of system RAM. Speech recognition and text-to-speech only fit next to it because the engine [lends VRAM](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026) from its context pool. Muse Glimmer remains my way back.

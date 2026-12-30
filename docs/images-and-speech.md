@@ -44,6 +44,8 @@ Qwen3-ASR 1.7B Q8 and Qwen3-TTS 1.7B Q8, both through llama.cpp on Vulkan.
 | Each picture | 5–8 s |
 | Lowest free VRAM | 257 MiB (66 MiB before I raised the margin next to pictures from 64 to 256 MiB) |
 
+**Update, 30 December 2026:** with the [drafter and more experts on the card](models/mistral-5-nano.md#what-limits-the-vram), less than 1 GiB is free, and the engine lends about 3 GiB. The same meeting took 206 s next to three writing chats, 13 pictures took 2–17 s, and at least 284 MiB stayed free. No errors.
+
 About 80 MiB of the engine still moved to system RAM and stayed there until a restart. These were 2 MiB chunks of the context pool, not experts. It happened when the vision encoder allocated more than 1 GiB at once, even with 257 MiB free. I have not checked whether they return to VRAM when a chat uses them.
 
 ### Settings

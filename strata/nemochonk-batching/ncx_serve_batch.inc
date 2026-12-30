@@ -1,5 +1,7 @@
 // Derived from Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors.
-// ncx_serve_batch.inc - `serve --parallel N`: N conversations at once (GEN, BGEN/BT/BDONE/BADM, BSTOP, BYIELD, STOP). No drafter.
+// ncx_serve_batch.inc - `serve --parallel N`: N conversations at once (GEN, BGEN/BT/BDONE/BADM, BSTOP, BYIELD, STOP).
+// Drafts (drafter --dmtp5 and prompt lookup, off with --spec 0) use the free rows of a step (8 at most). If one conversation writes alone,
+// Strata's rule decides (spec2_cycle), with several of them plan_rows: only drafts that pay off by measured time and hit rate.
 // BGEN <slot> runs in the named slot and replaces only that slot's conversation: the client in front decides who has to give way.
 // Saved prefixes of other slots are copied. BDROP <slot> clears an idle slot (its conversation moves to host RAM).
 // The slot number (Conv::lane) and the storage are separate: if the continuation lies elsewhere, the two swap their numbers.
@@ -41,9 +43,9 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         qp->cv.notify_all();
     }).detach();
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=0 mtp=0 images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d batch_slots=%d kv_pool_tokens=%d\n",
+                "expert_cache_mib=0 mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d batch_slots=%d kv_pool_tokens=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.nslots, (int)e.pack.experts.size(),
-                vis ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, N, e.kv_pool_tokens);
+                g_serve_spec && e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, N, e.kv_pool_tokens);
     std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -67,6 +69,10 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         double t0 = 0, last_pp = 0, pp_ms = 0, tg0 = 0;
         std::string owner = "-"; int prio = 9; double hold_s = 0, keep_s = 0;
         uint64_t h0 = 0, m0 = 0;
+        int id = 0; bool have_prev = false;  // drafter: number of the request, h_prev is valid
+        std::vector<int> H; SuffixDrafter look;
+        uint64_t drafted = 0, accepted = 0, cycles = 0, alone = 0, m_drafted = 0, m_accepted = 0;
+        int wait = 0, miss = 0;  // drafter with several writers: skip this many steps, no gain this many times in a row
     };
     std::unique_ptr<Job> reader;
     std::vector<std::unique_ptr<Job>> dec;
@@ -92,12 +98,80 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             if (ncx_lcp(c.cks[i].toks, c.live, c.cks[i].toks.size()) < c.cks[i].toks.size() || !ncx_imgs_match_live(c.cks[i].imgs, c.imgs)) c.cks.erase(c.cks.begin() + (long)i);
             else ++i;
     };
+    // ---- drafts (drafter --dmtp5, prompt lookup): fill free rows of a step with likely next tokens ----
+    // The drafter has ONE working state (ring, h_prev, position). Each slot keeps a copy, swapped on a slot change (4 MiB on the card), so the pointers in
+    // its recorded graphs stay valid. With several writers each slot only stores its hidden states; mt_sync catches up in one go.
+    // If the state is missing (SSD, very old checkpoint), the ring starts again at the continuation: weaker drafts, same answer.
+    Engine::Mtp& mt = e.mtp;
+    const bool spec_on = g_serve_spec != 0, mtp_on = spec_on && mt.loaded;
+    constexpr int PEND = 96;
+    struct Dr { int mpos = 0, lo = 0, top = 0, np = 0; uint8_t* ring = nullptr; bf16* h = nullptr; };  // h[0] = h_prev, h[1..np] = not caught up yet
+    std::vector<Dr> dr((size_t)N);
+    std::vector<ncx::GdpCommitDesc*> commit((size_t)N, nullptr);
+    int mt_cur = 0, job_id = 0, ctx_job = -1;
+    std::unique_ptr<Spec2> sp_greedy, sp_sampled;  // measured times and hit rates, shared by all conversations
+    float sp_temp = -1.f;
+    // with several writers: times per row count, separate for each number of conversations; up to how many of them there are drafts at all (NCX_SPEC_MULTI)
+    // and drafts from the drafter (NCX_SPEC_MULTI_MTP, above that only prompt lookup)
+    struct Cost {
+        double ms[9] = {0}; int cnt[9] = {0}; long last[9] = {0}, tick = 0, mtp_from = 0;
+        int n = 1; double got = 0, used = 0;
+        bool known(int T) const { return cnt[T] >= 2 && tick - last[T] < 512; }  // estimate old values again: otherwise one outlier blocks a row count forever
+        double at(int T) const { return T <= n ? ms[n] : known(T) ? ms[T] : at(T - 1) + 0.12 * ms[n]; }
+        void add(int T, double x) { if (!cnt[T]++) return; ms[T] = cnt[T] == 2 ? x : 0.85 * ms[T] + 0.15 * std::min(x, 3 * ms[T]); last[T] = tick; }  // the first step of a size runs cold
+        // does the drafter pay off overall, its own time included? If not, pause for 256 steps
+        void tried(double tokens, double x) { got += tokens; used += x; if (used < 32 * ms[n]) return; if (got / used < n / ms[n]) mtp_from = tick + 256; got = used = 0; }
+    };
+    std::vector<Cost> sp_cost((size_t)N + 1);
+    const int multi = std::getenv("NCX_SPEC_MULTI") ? std::atoi(std::getenv("NCX_SPEC_MULTI")) : N, multi_mtp = std::getenv("NCX_SPEC_MULTI_MTP") ? std::atoi(std::getenv("NCX_SPEC_MULTI_MTP")) : N;
+    if (spec_on) e.gdp_snap_alloc();
+    const size_t rk = (size_t)mt.W_mtp * ATT_HD, rs = (size_t)mt.W_mtp * sizeof(float), hb = (size_t)H * 2;
+    auto dcopy = [&](void* d, const void* s, size_t n) { CK(cudaMemcpyAsync(d, s, n, cudaMemcpyDeviceToDevice, e.st)); };
+    if (spec_on) for (int s = 0; s < N; ++s) {
+        std::vector<ncx::GdpCommitDesc> v;
+        for (size_t i = 0; i < e.L.size(); ++i) if (e.L[i].mixer == 1) {
+            const Gdp& g = e.L[i].gdp; const Engine::BLayer& b = e.slotmem[(size_t)s].l[i];
+            v.push_back({g.ver_fused, b.q, b.k, b.v, g.conv_w, g.A_log, g.dt_bias, b.s});
+        }
+        commit[(size_t)s] = e.dalloc<ncx::GdpCommitDesc>(v.size());
+        CK(cudaMemcpy(commit[(size_t)s], v.data(), v.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+        if (mtp_on) { dr[(size_t)s].ring = e.dalloc<uint8_t>(2 * (rk + rs)); dr[(size_t)s].h = e.dalloc<bf16>((size_t)(PEND + 1) * H); }
+    }
+    auto mt_settle = [&]() { if (mt.anchor_ready) { --mt.mpos; mt.anchor_ready = false; } };
+    auto mt_copy = [&](Dr& d, bool save) {
+        const std::pair<void*, size_t> part[] = {{mt.kc_i8, rk}, {mt.vc_i8, rk}, {mt.ks_f32, rs}, {mt.vs_f32, rs}};
+        size_t o = 0;
+        for (auto& x : part) { if (save) dcopy(d.ring + o, x.first, x.second); else dcopy(x.first, d.ring + o, x.second); o += x.second; }
+        if (save) { dcopy(d.h, mt.h_prev, hb); d.mpos = mt.mpos; d.lo = mt.mpos_lo; d.top = mt.ring_max_written; }
+        else { dcopy(mt.h_prev, d.h, hb); mt.mpos = d.mpos; mt.mpos_lo = d.lo; mt.ring_max_written = d.top; }
+    };
+    auto mt_bind = [&](int s) { if (!mtp_on || s == mt_cur) return; mt_settle(); mt_copy(dr[(size_t)mt_cur], true); mt_copy(dr[(size_t)s], false); mt_cur = s; };
+    auto mt_sync = [&](int s, bool settle = true) {  // afterwards the ring covers all tokens read in this slot except the last one
+        if (!mtp_on) return;
+        mt_bind(s);
+        Dr& d = dr[(size_t)s];
+        if (settle || d.np) mt_settle();
+        if (!d.np) return;
+        const std::vector<int>& lv = cv[(size_t)s].live;
+        if ((size_t)(mt.mpos + d.np) < lv.size()) mtp_kv_only(e, lv.data() + mt.mpos + 1, d.h, d.np);
+        else mt.reset_ring(mt.mpos + d.np);
+        dcopy(mt.h_prev, d.h + (size_t)d.np * H, hb);
+        d.np = 0;
+    };
+    auto mt_note = [&](int s, int r) {  // row r of the shared step belongs to slot s
+        Dr& d = dr[(size_t)s];
+        if (d.np == PEND) mt_sync(s);
+        if (!d.np && mt_cur == s) { mt_settle(); dcopy(d.h, mt.h_prev, hb); }
+        ++d.np;
+        dcopy(d.h + (size_t)d.np * H, e.d_final_h + (size_t)r * H, hb);
+    };
     auto add_ckpt = [&](int s) {  // state of slot s at its current position
         e.slot_bind(s);
         Conv& c = cv[(size_t)s];
         if (!prefix_cache || e.pos < 16 || c.live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> im;
         if (!imgs_at(c, (size_t)e.pos, im)) return;
+        mt_sync(s);
         for (auto& k : c.cks) if (k.toks.size() == (size_t)e.pos) { k.used = ++clock; return; }  // prune() keeps cks consistent with live
         if ((int)c.cks.size() >= max_ckpts) {
             size_t v = 0;
@@ -144,7 +218,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         }
     };
     const ncx::Spill::Sync sp_sync = [&]() { CK(cudaStreamSynchronize(e.st)); };
-    if (const char* sd = std::getenv("NCX_SPILL_DIR"); conv_on && sd && *sd && !e.mtp.loaded && !e.kv_stream_on && !e.sm120_kv_planar && !e.sm120_idx_on) {
+    if (const char* sd = std::getenv("NCX_SPILL_DIR"); conv_on && sd && *sd && !e.kv_stream_on && !e.sm120_kv_planar && !e.sm120_idx_on) {
         struct stat a {}, b {};
         if (stat("/proc/self/exe", &a) == 0 && stat(model.c_str(), &b) == 0) {
             const uint64_t f[] = {(uint64_t)a.st_size, (uint64_t)a.st_mtime, (uint64_t)b.st_size, (uint64_t)b.st_mtime, (uint64_t)e.kv_type, VOCAB, n_dsa, n_gdp, row_b, ncx_ckpt_layer_bytes()};
@@ -270,6 +344,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             const bool old = (p.toks.size() < len && ncx_lcp(p.toks, c.live, p.toks.size()) == p.toks.size()) || (pl > 0 && pl < len && ncx_lcp(p.toks, c.live, pl) == pl);
             if (&p != protect && old && ncx_imgs_match_live(p.imgs, im)) unpark(i); else ++i;
         }
+        mt_sync(s);
         std::vector<NcxCkpt> more;
         if (leaving) {
             thin(c.cks);
@@ -313,7 +388,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         report();
         return true;
     };
-    auto wipe = [&](int s) { e.slot_bind(s); e.pos = 0; cv[(size_t)s].live.clear(); cv[(size_t)s].imgs.clear(); cv[(size_t)s].cks = std::vector<NcxCkpt>(); cv[(size_t)s].prompt_len = 0; };
+    auto wipe = [&](int s) { e.slot_bind(s); e.pos = 0; cv[(size_t)s].live.clear(); cv[(size_t)s].imgs.clear(); cv[(size_t)s].cks = std::vector<NcxCkpt>(); cv[(size_t)s].prompt_len = 0; dr[(size_t)s].np = 0; };
     // the idle slot that has to give way next: expired hold time, lower rank, oldest. held=false: only with an expired hold time
     auto idle_slot = [&](int a, int b, bool held, unsigned skip = 0) -> int {
         int v = -1;
@@ -376,15 +451,17 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
     };
     auto done_line = [&](const Job& j, int gen, double tg_ms, const char* fin) {
         const uint64_t h = e.tier.hits - j.h0, m = e.tier.misses - j.m0;
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu 0 0\n", gen, j.n, j.pp_ms, tg_ms, fin, j.reused, (unsigned long long)h, (unsigned long long)(h + m));
+        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen, j.n, j.pp_ms, tg_ms, fin, (unsigned long long)j.accepted, (unsigned long long)j.drafted, j.reused, (unsigned long long)h, (unsigned long long)(h + m));
     };
     auto release = [&](const Job& j) { Conv& c = cv[(size_t)j.c]; c.busy = false; c.used = ++clock; c.last = now_s(); blocked = false; };
     auto finish_dec = [&](Job& j, const char* fin) {  // end of a decoding conversation
         const double ms = (now_s() - j.tg0) * 1e3;
         add_ckpt(j.c);
-        if (j.bgen) std::printf("BDONE %d %d %s %.1f\n", j.lane, j.gen, std::strcmp(fin, "stopped") == 0 ? "cancel" : fin, ms);
+        if (j.bgen) std::printf("BDONE %d %d %s %.1f drafts=%llu:%llu\n", j.lane, j.gen, std::strcmp(fin, "stopped") == 0 ? "cancel" : fin, ms, (unsigned long long)j.drafted, (unsigned long long)j.accepted);
         else done_line(j, j.gen, ms, fin);
         std::fflush(stdout);
+        if (j.drafted) std::fprintf(stderr, "[batch] drafts: %d tokens in %.1f s (%.0f t/s), %llu of them alone in %llu steps, accepted %llu of %llu, next to others %llu of %llu\n", j.gen, ms / 1e3, j.gen / std::max(1e-3, ms / 1e3),
+                                    (unsigned long long)j.alone, (unsigned long long)j.cycles, (unsigned long long)(j.accepted - j.m_accepted), (unsigned long long)(j.drafted - j.m_drafted), (unsigned long long)j.m_accepted, (unsigned long long)j.m_drafted);
         release(j);
     };
     auto emit = [&](Job& j, bool first) -> const char* {  // prints j.next; returns the reason if that was the end
@@ -580,7 +657,12 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         j.t0 = j.last_pp = now_s();
         if (e.pp_on) e.pp_end();
         Conv& c = cv[(size_t)dst];
+        if (mtp_on && src >= 0 && src != dst && !pk) { mt_sync(src); mt_copy(dr[(size_t)src], true); mt_cur = dst; }  // fork: the ring goes along
+        mt_bind(dst);
+        mt_settle();
+        dr[(size_t)dst].np = 0;
         e.slot_bind(dst);
+        bool mt_ok = false;
         if (se) {
             const double t = now_s();
             std::vector<ncx::SpillPart> want;
@@ -623,6 +705,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             size_t b = 0;
             pk->used = ++clock;
             ncx_park_restore(e, *pk, *ck, b);
+            mt_ok = ck->mtp_ok;
             c.cks.clear();
             for (auto& k : pk->ckpts) if (k.toks.size() <= best && (int)c.cks.size() < max_ckpts) c.cks.push_back(k);
             std::fprintf(stderr, "[batch] conversation with %zu tokens restored (%.0f MiB, %.0f ms)\n", best, b / 1048576.0, (now_s() - t) * 1e3);
@@ -644,10 +727,14 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             }
             const_cast<NcxCkpt*>(ck)->used = ++clock;
             ncx_ckpt_restore(e, *ck);
+            mt_ok = ck->mtp_ok;
         } else {
             e.slot_zero();
             c.cks.clear();
         }
+        if (mtp_on && !(mt_ok && mt.mpos == (int)best - 1)) { mt_ok = false; mt.reset_ring((int)best); }
+        j.have_prev = mt_ok;
+        j.id = ++job_id;
         pos_sync();
         c.live = j.ids;
         c.imgs = std::move(new_imgs);
@@ -681,6 +768,12 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             e.img_active = j.img;
             e.forward(j.ids.data() + j.o, T);
             e.img_active = false;
+            if (mtp_on) {
+                mt_bind(j.c);
+                mtp_prefill_chunk(e, j.ids.data(), j.o, T, j.n, j.have_prev);
+                dcopy(mt.h_prev, e.d_final_h + (size_t)(T - 1) * H, hb);
+                j.have_prev = true;
+            }
             j.o += T;
             if (j.o == j.n) e.logits(T - 1, 1);
             CK(cudaStreamSynchronize(e.st));
@@ -727,6 +820,70 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         else dec.push_back(std::move(reader));
     };
 
+    // history of a request for prompt lookup and drafter: everything read plus the next token. Returns where it is new
+    auto hist = [&](Job& j) -> size_t {
+        const std::vector<int>& lv = cv[(size_t)j.c].live;
+        const size_t from = j.H.size();
+        if (from == lv.size() + 1) return from;
+        if (!from) { j.H = lv; j.look.reset(lv, 3); }
+        else for (size_t i = from; i < lv.size(); ++i) j.H.push_back(lv[i]);
+        j.H.push_back(j.next);
+        j.look.cur_pos = -1;
+        j.look.cur_len = 0;
+        return from;
+    };
+    auto spec_of = [&](const Job& j) -> Spec2& { auto& up = j.temp <= 0.f ? sp_greedy : sp_sampled; if (!up) up.reset(new Spec2(e)); return *up; };
+    // one step for the only writing conversation: get drafts and verify them in one window (spec2_cycle), same result as without drafts
+    auto solo_step = [&]() {
+        Job& j = *dec[0];
+        Conv& c = cv[(size_t)j.c];
+        const int most = std::min({e.acfg.spec_max_t, e.Tmax, e.max_ctx - e.slotmem[(size_t)j.c].pos - 1});
+        const int max_t = most > 1 && room(j.c, e.slotmem[(size_t)j.c].pos + most, -1, nullptr) ? most : 1;
+        e.slot_bind(j.c);
+        Spec2& S = spec_of(j);
+        S.cfg.mtp_gate = j.temp > 0.f ? e.acfg.spec_gate_sampled : e.acfg.spec_gate;
+        if (j.temp > 0.f) {
+            if (sp_temp > 0.f && std::fabs(j.temp - sp_temp) > 0.15f) { S.mtp_rate_ratio = 1.0; S.since_mtp = 0; }
+            sp_temp = j.temp;
+        }
+        S.cfg.use_mtp = mtp_on && e.acfg.spec_mtp;
+        S.cfg.max_t = max_t;
+        const size_t from = hist(j);
+        std::swap(S.H, j.H);
+        std::swap(S.look, j.look);
+        S.gen_start = (size_t)j.n;
+        mt_sync(j.c, false);
+        if (mtp_on && ctx_job != j.id) { e.mtp_begin_request(S.H.data(), (int)S.H.size()); ctx_job = j.id; }
+        else if (from < S.H.size()) e.mtp_note_tokens(S.H.data() + from, (int)(S.H.size() - from));
+        mt.d_gdp_commit = commit[(size_t)j.c];
+        const uint64_t d0 = S.st.drafted[1] + S.st.drafted[2], a0 = S.st.accepted[1] + S.st.accepted[2];
+        const int budget = std::max(1, (int)(strata::core::slot_cap(j.max_new, j.hold) - j.gen));
+        std::function<int(int)> pick;
+        std::function<void(int)> prep;
+        sampler.prepared_rows = 0;
+        if (j.temp > 0.f) {
+            prep = [&](int n) { sampler.prepare(e, n, j.temp, j.top_p, j.min_p, j.top_k); };
+            pick = [&](int r) { return sampler.sample_row(e, r, row, j.temp, j.top_p, j.min_p, j.top_k, j.rng); };
+        }
+        const bool cpu = e.cpu_experts_on;
+        e.cpu_experts_on = e.spec_allow_cpu_experts();
+        std::vector<int> out;
+        bool stop = false;
+        const int n = spec2_cycle(S, j.next, budget, out, stop, pick, prep);
+        e.cpu_experts_on = cpu;
+        pos_sync();
+        c.live.push_back(j.next);
+        c.live.insert(c.live.end(), out.begin(), out.begin() + std::max(0, n - 1));  // the last one has not been read yet
+        std::swap(S.H, j.H);
+        std::swap(S.look, j.look);
+        ++j.cycles; j.alone += (uint64_t)n;
+        j.drafted += S.st.drafted[1] + S.st.drafted[2] - d0; j.accepted += S.st.accepted[1] + S.st.accepted[2] - a0;
+        const char* fin = nullptr;
+        for (int t : out) { j.next = t; fin = emit(j, false); }
+        std::fflush(stdout);
+        if (fin) { finish_dec(j, fin); dec.clear(); }
+    };
+
     auto dec_step = [&]() {
         for (size_t i = 0; i < dec.size();) {  // room for the next token; if the pool is empty, the conversation ends cleanly
             Job& j = *dec[i];
@@ -735,28 +892,133 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         }
         const int n = (int)dec.size();
         if (!n) return;
+        if (n == 1 && spec_on && (dec[0]->temp <= 0.f || e.acfg.spec_sampled)) return solo_step();
+        // row plan: the next token of each conversation, followed by its drafts
+        struct Plan { std::vector<int> d; std::vector<float> q; std::vector<int> bin; int src = 0, k = 0, r0 = 0, acc = 0; double p = 1; };  // src 1 prompt lookup, 2 drafter
+        std::vector<Plan> pl((size_t)n);
+        const bool draft = n > 1 && spec_on && n <= multi && e.acfg.spec_sampled;
+        Cost* cost = nullptr;
+        bool tried = false;
+        int T = n;
+        double spent = 0;
+        if (n > 1 && n < 9 && spec_on) { cost = &sp_cost[(size_t)n]; cost->n = n; ++cost->tick; }
+        if (draft && n < 8 && cost->cnt[n] >= 4 && cost->tick % 64) {  // every 64th step without drafts: keeps the reference time fresh
+            const double t0 = now_s();
+            for (int i = 0; i < n; ++i) {
+                Job& j = *dec[(size_t)i]; Plan& p = pl[(size_t)i];
+                Spec2& S = spec_of(j);
+                hist(j);
+                const int most = std::min({8 - n, (int)(strata::core::slot_cap(j.max_new, j.hold) - j.gen) - 1, e.max_ctx - e.slotmem[(size_t)j.c].pos - 2});
+                if (most < 1) continue;
+                int L = 0;
+                j.look.sync_gen(j.H, j.H.size() - 2);
+                const int end = j.look.find(j.H, L);
+                if (end >= 0 && L >= 3) {
+                    const int b = Spec2::look_bin(L);
+                    const float q = (float)Spec2::bin_q(S.lb[b], Spec2::look_prior(b), 4.0);
+                    for (int x = end + 1; x < (int)j.H.size() && (int)p.d.size() < most && j.H[(size_t)x] != 2; ++x) { p.d.push_back(j.H[(size_t)x]); p.q.push_back(q); p.bin.push_back(b); }
+                    if (!p.d.empty()) p.src = 1;
+                }
+                if (p.src && p.q[0] > 0.8f) continue;
+                if (!mtp_on || !e.acfg.spec_mtp || n > multi_mtp || cost->tick < cost->mtp_from) continue;
+                if (j.wait > 0) { --j.wait; continue; }
+                bool known = false;
+                for (auto& x : dec) known |= x->id == ctx_job;
+                if (!known) { e.mtp_begin_request(j.H.data(), (int)j.H.size()); ctx_job = j.id; }
+                mt_sync(j.c);
+                tried = true;
+                Plan m; m.src = 2;
+                const int at = mt.mpos;
+                double joint = 1;
+                for (int d = 0, tok = j.next; d < std::min(most, 3); ++d) {
+                    const auto r = e.mtp_draft_step(&tok, at + d, d == 0 ? 0 : d + 1);
+                    if (r.tok == 2) break;
+                    const int b = Spec2::prob_bin(r.prob);
+                    m.d.push_back(r.tok); m.q.push_back((float)S.mp_q(d, b)); m.bin.push_back(b);
+                    joint *= m.q.back();
+                    tok = r.tok;
+                    if (joint < 0.75) break;
+                }
+                // mpos stays: the next mt_sync runs this cell again, together with the accepted ones
+                if (!m.d.empty() && (!p.src || m.q[0] > p.q[0])) p = std::move(m);
+            }
+            spent = 1e3 * (now_s() - t0);
+            // add the most likely draft row by row as long as tokens per time go up
+            double E = n;
+            while (T < 8) {
+                int v = -1; double best = 0;
+                for (int i = 0; i < n; ++i) { Plan& p = pl[(size_t)i]; if (p.k < (int)p.d.size() && p.p * p.q[(size_t)p.k] > best) { best = p.p * p.q[(size_t)p.k]; v = i; } }
+                if (v < 0 || (E + best) / (cost->at(T + 1) + spent) <= E / (cost->at(T) + spent)) break;
+                Plan& p = pl[(size_t)v];
+                p.p = best; ++p.k; ++T; E += best;
+            }
+            T = 0;
+            for (int i = 0; i < n; ++i) {
+                Job& j = *dec[(size_t)i]; Plan& p = pl[(size_t)i];
+                if (p.k && !room(j.c, e.slotmem[(size_t)j.c].pos + 1 + p.k, -1, nullptr)) p.k = 0;
+                if (p.src == 2) { if (p.k) j.miss = 0; else { j.miss = std::min(j.miss + 1, 4); j.wait = (1 << j.miss) - 1; } }
+                T += 1 + p.k;
+            }
+        }
         int ids[8], sl[8], nx[8];
-        for (int r = 0; r < n; ++r) { ids[r] = dec[(size_t)r]->next; sl[r] = dec[(size_t)r]->c; }
+        const double t0 = now_s();
+        T = 0;
+        for (int i = 0; i < n; ++i) {
+            Plan& p = pl[(size_t)i];
+            p.r0 = T;
+            for (int x = 0; x <= p.k; ++x, ++T) { ids[T] = x ? p.d[(size_t)x - 1] : dec[(size_t)i]->next; sl[T] = dec[(size_t)i]->c; }
+        }
         if (n == 1) { e.slot_bind(sl[0]); e.forward(ids, 1); pos_sync(); }
-        else e.forward_batch(ids, sl, n);
-        for (int r = 0; r < n; ++r) cv[(size_t)sl[r]].live.push_back(ids[r]);
-        e.logits(0, n);
+        else e.forward_batch(ids, sl, T, T > n);
+        e.logits(0, T);
         bool any_greedy = false, same = true;
         const Job& a = *dec[0];
         for (auto& d : dec) { any_greedy |= d->temp <= 0.f; same &= d->temp == a.temp && d->top_p == a.top_p && d->min_p == a.min_p && d->top_k == a.top_k; }
-        if (any_greedy) { if (n == 1) nx[0] = e.argmax_row0(); else e.argmax_rows(n, nx); }
+        if (any_greedy) { if (T == 1) nx[0] = e.argmax_row0(); else e.argmax_rows(T, nx); }
         sampler.prepared_rows = 0;
-        if (!any_greedy && same) sampler.prepare(e, n, a.temp, a.top_p, a.min_p, a.top_k);
-        for (int r = 0; r < n; ++r) {
-            Job& j = *dec[(size_t)r];
-            if (j.temp > 0.f) nx[r] = sampler.sample_row(e, r, row, j.temp, j.top_p, j.min_p, j.top_k, j.rng);
+        if (!any_greedy && same) sampler.prepare(e, T, a.temp, a.top_p, a.min_p, a.top_k);
+        for (int i = 0; i < n; ++i) {  // as in a single step: sample once per row, stop at the first token that differs
+            Job& j = *dec[(size_t)i]; Plan& p = pl[(size_t)i];
+            for (int x = 0; x <= p.k; ++x) {
+                const int r = p.r0 + x;
+                if (j.temp > 0.f) nx[r] = sampler.sample_row(e, r, row, j.temp, j.top_p, j.min_p, j.top_k, j.rng);
+                if (x == p.k || nx[r] != p.d[(size_t)x]) { p.acc = x; break; }
+            }
+        }
+        bool undo = false;
+        for (int i = 0; i < n; ++i) {
+            Job& j = *dec[(size_t)i]; Plan& p = pl[(size_t)i];
+            std::vector<int>& lv = cv[(size_t)j.c].live;
+            lv.insert(lv.end(), ids + p.r0, ids + p.r0 + p.acc + 1);
+            if (mtp_on) for (int x = 0; x <= p.acc; ++x) mt_note(j.c, p.r0 + x);  // only after the sampler, it needs the logits
+            if (p.acc < p.k) { undo = true; e.gdp_rewind(j.c, p.r0, p.k + 1, p.acc + 1); e.slotmem[(size_t)j.c].pos -= p.k - p.acc; }
+            if (!p.k) continue;
+            Spec2& S = spec_of(j);
+            j.drafted += (uint64_t)p.k; j.accepted += (uint64_t)p.acc; j.m_drafted += (uint64_t)p.k; j.m_accepted += (uint64_t)p.acc;
+            if (p.src == 1) { Spec2::Bin& b = S.lb[p.bin[0]]; b.acc = 0.98 * b.acc + p.acc; b.dr = 0.98 * b.dr + std::min(p.k, p.acc + 1); }
+            else for (int x = 0; x < p.k && x <= p.acc; ++x) { Spec2::Bin& b = S.mp[x ? 1 : 0][p.bin[(size_t)x]]; b.acc = 0.98 * b.acc + (x < p.acc); b.dr = 0.98 * b.dr + 1; }
+        }
+        if (n > 1) e.pos = e.slotmem[(size_t)e.slot_cur].pos;
+        if (cost) {
+            if (undo) CK(cudaStreamSynchronize(e.st));  // the rewind belongs to this step
+            const double x = 1e3 * (now_s() - t0);
+            int made = n;
+            for (auto& p : pl) made += p.acc;
+            cost->add(T, x);
+            if (tried) cost->tried(made, x + spent);
         }
         std::vector<std::unique_ptr<Job>> keep;
         std::vector<std::pair<std::unique_ptr<Job>, const char*>> ended;
-        for (int r = 0; r < n; ++r) {
-            dec[(size_t)r]->next = nx[r];
-            const char* fin = emit(*dec[(size_t)r], false);
-            if (fin) ended.emplace_back(std::move(dec[(size_t)r]), fin); else keep.push_back(std::move(dec[(size_t)r]));
+        for (int i = 0; i < n; ++i) {
+            Job& j = *dec[(size_t)i]; const Plan& p = pl[(size_t)i];
+            const char* fin = nullptr;
+            for (int x = 0; x <= p.acc; ++x) {
+                j.next = nx[p.r0 + x];
+                fin = emit(j, false);
+                if (draft && !j.H.empty()) { j.H.push_back(j.next); j.look.note_committed(j.H, j.next); }
+            }
+            if (draft && mtp_on && ctx_job >= 0) e.mtp_note_tokens(nx + p.r0, p.acc + 1);
+            if (fin) ended.emplace_back(std::move(dec[(size_t)i]), fin); else keep.push_back(std::move(dec[(size_t)i]));
         }
         std::fflush(stdout);
         dec = std::move(keep);

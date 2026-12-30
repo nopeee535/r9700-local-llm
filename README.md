@@ -2,7 +2,7 @@
 
 Measurements, configs and pitfalls from running local models every day on one **AMD Radeon AI PRO R9700 (32 GB, RDNA4, gfx1201)** under Linux, with [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan) and [Strata](https://github.com/Niko1221/Strata) (HIP).
 
-These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 29 December 2026.
+These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 30 December 2026.
 
 ## Results at a glance
 
@@ -12,7 +12,7 @@ Newest first. **Available context** is what I configured: the limit per request,
 
 | Model | Engine | Date (2026) | Code / prose | Two or more requests | Available context | Largest tested |
 |---|---|---|---|---|---|---|
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.45, `IQ2_S`, vision | 29 Dec | 79–86 | 4 slots with [my patch](strata/nemochonk-batching/README.md): 171–189 in total | 512K each, 768K shared | 468K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.45 + DMTP-5, `IQ2_S`, vision | 30 Dec | 116–121 / 97–106 | 4 slots with [my patch](strata/nemochonk-batching/README.md): 200 / 201 in total | 512K each, 768K shared | 468K |
 | [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE) | llama.cpp, `IQ2_S`, text only | 24 Dec | 69 / 86 | – | 128K, one slot | 8K |
 | [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) (dense) | llama.cpp + DFlash-2 | 24 Dec | 74 / 41 | 4 slots: 84–99 in total | 1M each, about 1.25M shared with room for speech models, [1.5M without](docs/models/muse-glimmer-1.5-30b.md#how-much-context-fits) | 248K |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 11 Dec | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 512K each, 512K shared | 375K (one chat, stock 0.1.75.1) |
@@ -27,7 +27,7 @@ Same setups and context sizes as above. The card has 31.9 GiB.
 
 | Setup | VRAM after start | Highest VRAM seen | System RAM |
 |---|---|---|---|
-| Mistral 5 Nano, Strata | 30.1 GiB | 31.6 GiB (pictures and speech) | **12.1 GiB** after start, 13.8 GiB after half an hour of use |
+| Mistral 5 Nano, Strata | 31.1 GiB | 31.6 GiB (pictures and speech) | up to **15.9 GiB** under load |
 | Mistral 5 Nano, llama.cpp, text only | 31.4 GiB | 31.5 GiB (29K prompt) | 0.4–0.6 GiB |
 | Muse Glimmer 1.5, llama.cpp | 28.3 GiB | 28.4 GiB (29K prompt) | 1.8–2.1 GiB |
 | Qwen4-35B-A3B, Strata | 28.2 GiB | 31.8 GiB (picture, stock 0.1.75.1) | **10.9 GiB**, plus a 20.3 GiB table read through the file cache |
@@ -36,7 +36,7 @@ Same setups and context sizes as above. The card has 31.9 GiB.
 | Inkling 2 Mini, llama.cpp | 28.4 GiB | 31.6 GiB (428K + 56K) | not measured |
 | Qwen3.8-27B, llama.cpp | about 29.5 GiB | 31.7 GiB (230K + 58K) | not measured |
 
-- **System RAM** is what the engine really holds, including RAM that the GPU driver uses for it (GTT). A range means after start, then after two prompts of 29K–41K tokens. The first five rows were measured on 28 December 2026, except for the highest VRAM of Mistral with Strata and of both Qwen4 rows, which come from earlier tests.
+- **System RAM** is what the engine really holds, including RAM that the GPU driver uses for it (GTT). A range means after start, then after two prompts of 29K–41K tokens. Mistral with Strata was measured on 30 December 2026 with the drafter, and its RAM value is the peak of a load test. The next four rows are from 28 December, except for the highest VRAM of both Qwen4 rows, which comes from earlier tests.
 - **The file cache is not included.** llama.cpp maps the model file, so tools can show 15 GiB or more. Linux frees that when another program needs it.
 - **llama.cpp needs almost no RAM when the model fits on the card.** It grows with prompt caches and checkpoints. I cap the cache with `--cache-ram 3072`; [checkpoints need their own limit](docs/llama.cpp.md#checkpoints-and-hybrid-models).
 - **Mistral 5 Nano in Strata** keeps the experts that do not fit on the card in RAM. [Set the limits](docs/models/mistral-5-nano.md#read-this-before-you-start-strata) before you start it.
@@ -48,7 +48,7 @@ Same setups and context sizes as above. The card has 31.9 GiB.
 2. **Use Linux 7.3.8 or newer** if you run HIP software that remaps GPU memory. Older kernels can leave stale GPU translations, which showed up here as wrong data and crashes. [Details](docs/r9700.md#stale-gpu-translations-before-linux-738)
 3. **Watch GTT, not only VRAM.** When VRAM is full, the driver silently moves memory to system RAM. Prompt reading fell from about 1,500 to 135 t/s. [How to spot it](docs/r9700.md#vram-overflow-into-system-ram)
 4. **Check the clock when speed drops for no reason.** The card sometimes stays near 1.8 GHz at about 90 W. [Symptoms](docs/r9700.md#the-clock-sometimes-stays-low)
-5. **Measure drafters on your own text.** The same drafter gained 3 % on code and lost 27 % on prose. [Comparison](docs/llama.cpp.md#drafters-code-is-not-prose)
+5. **Measure drafters on your own text.** The same drafter gained 3 % on code and lost 27 % on prose. [Comparison](docs/llama.cpp.md#drafters-code-is-not-prose). Test it again after updates: for Mistral 5 Nano in Strata it went from useless to [+10–35 %](docs/models/mistral-5-nano.md#update-30-december-2026-the-drafter-with-up-to-three-writers)
 6. **Prefix cache beats raw speed for agents.** One engine decoded 21 % faster and still took 35 % longer for an agent task, because it kept re-reading the conversation. [The run](docs/models/qwen4-35b-a3b.md#agent-run-why-the-cache-matters)
 7. **Limit the RAM of an engine yourself when it runs in a container.** Strata planned with the container's 32 GB and ran the whole host out of memory. [What helped](docs/models/mistral-5-nano.md#read-this-before-you-start-strata)
 8. **On a slow PCIe link, let the CPU compute the experts that do not fit.** Strata only does this by itself with 8 cores or more. [The switch and the numbers](docs/models/mistral-5-nano.md#update-25-december-2026-strata-v0242)
@@ -68,7 +68,7 @@ Same setups and context sizes as above. The card has 31.9 GiB.
 | [run/](run/) | llama-server start scripts |
 | [bench/](bench/) | Small benchmark scripts without dependencies |
 | [host/](host/) | Power-limit service, udev rule and LXC example |
-| [strata/nemochonk-batching/](strata/nemochonk-batching/) | Patch: several requests at once for Mistral 5 Nano in Strata on AMD, idle chats on the SSD |
+| [strata/nemochonk-batching/](strata/nemochonk-batching/) | Patch: several requests at once for Mistral 5 Nano in Strata on AMD, with drafter, idle chats on the SSD |
 | [repro/](repro/) | Standalone reproducer for the `hipMemUnmap` problem |
 
 ## Test machine
