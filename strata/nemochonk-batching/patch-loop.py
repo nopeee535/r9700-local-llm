@@ -1,4 +1,4 @@
-"""Close repeated thinking instead of ending the reply: patch-loop.py <Strata source folder>. Changes only terminal/serve/server.py, no new engine build. Fits v0.2.47, with or without patch-0245.py.
+"""Close repeated thinking instead of ending the reply: patch-loop.py <Strata source folder>. Changes only terminal/serve/server.py, no new engine build. Fits v0.2.47 and v0.2.48, with or without the batching patch.
 Contains excerpts from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors.
 
 For NemoChonk, Strata turns "reasoning_loop_recovery": "recover" into "stop", which ends the reply without an answer. The server can already close the thinking the way

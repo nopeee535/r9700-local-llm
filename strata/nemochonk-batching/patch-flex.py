@@ -1,4 +1,4 @@
-"""Flexible expert pool: patch-flex.py <Strata source folder>, after patch-0245.py. Fits v0.2.45 and v0.2.47; I only use it with v0.2.47.
+"""Flexible expert pool: patch-flex.py <Strata source folder>, after patch-0248.py. Fits v0.2.48.
 Contains excerpts from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors."""
 import shutil, sys
 from pathlib import Path
@@ -65,6 +65,7 @@ if "bool NcxVision::ensure_gpu_loaded(" in t:
     size_t need = (size_t)1 << 20, big = 0;
     for (const auto& t : pk.tensors) { need += (size_t)((t.bytes + 255u) & ~uint64_t{255}); big = std::max<size_t>(big, (size_t)t.numel()); }
     need += (big * (fp32_activations ? 4u : 2u) + 255u) & ~(size_t)255u;
+    need += (size_t)33 << 20;  // since 0.2.48 the work memory of the BLAS library is in there as well (32 MiB)
     need = (need + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1);
     if (ncx_vision_room && !ncx_vision_room(need)) { err = "no VRAM for the image weights"; return false; }
     void* one = nullptr;

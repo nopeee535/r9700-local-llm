@@ -10,7 +10,7 @@
 | Qwen4-35B-A3B | main engine 0.1.84 and 0.1.89 | Stalls or crashes on 33K prompts. [Stable in short tests](#update-23-december-2026-what-stops-the-crash) with a switch or an own build of v0.2.40 |
 | Inkling 2 Mini | `strata-inkling` 0.1.70 | 70 t/s, or 92 with DFlash 2 (llama.cpp: 44, or 52 with DSpark) |
 | Muse Glimmer 1.5 | 0.1.93 (v0.2.41) | Fast with one slot, slow at long context with four. [Numbers](#muse-glimmer-15) |
-| Mistral 5 Nano 95B | 0.1.99 (v0.2.47), own build | My daily engine since 27 December 2026. With the drafter 106–126 t/s for code and 101–108 for prose, about 225 in total with four requests and 299 with eight through [my batching patch](../strata/nemochonk-batching/README.md), which also [keeps idle chats on the SSD](../strata/nemochonk-batching/README.md#conversations-on-the-ssd). [Needs a switch on a slow PCIe link](models/mistral-5-nano.md#update-25-december-2026-strata-v0242). [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
+| Mistral 5 Nano 95B | 0.1.100 (v0.2.48), own build | My daily engine since 27 December 2026. With the drafter 114–131 t/s for code and 103–111 for prose, about 235 in total with four requests and 308 with eight through [my batching patch](../strata/nemochonk-batching/README.md), which also [keeps idle chats on the SSD](../strata/nemochonk-batching/README.md#conversations-on-the-ssd). [Needs a switch on a slow PCIe link](models/mistral-5-nano.md#update-25-december-2026-strata-v0242). [Set RAM limits first](models/mistral-5-nano.md#read-this-before-you-start-strata) |
 | Qwen3.8-Flash-Next 125B | 0.1.47 | Works with one slot and enough RAM |
 
 From v0.2.33 on, Qwen4 runs on AMD only through the main engine. `strata-q4-lite` is no longer offered there.
@@ -92,21 +92,23 @@ With four slots it slows down at long context: reading 94K at 183 t/s, then 8.5 
 - **Build with the ROCm version of the official package** (7.14.1 for 0.1.96). ROCm 7.10 gave garbage from unpatched source.
 - **The official Linux HIP package of 0.1.97 was reported to crash at start** ([#12253](https://github.com/Niko1221/Strata/issues/12253)), and with long prompts and `--kv-resident` ([#12264](https://github.com/Niko1221/Strata/issues/12264)). Both are listed as fixed in v0.2.46. I run with `--kv-resident 0` and did not see either.
 - **`tool_choice: "none"` with Mistral 5 Nano in v0.2.45** can return a raw `[TOOL_CALLS]…` as text ([#12326](https://github.com/Niko1221/Strata/issues/12326)). Fixed in v0.2.47. In older versions, leave out `tools` in that request.
-- **The drafter changes answers with Mistral 5 Nano on this card**, although drafts should only change the speed: 6 of 6 answers at temperature 0 differed (official 0.1.97; I have not repeated this with 0.1.99). [Details](models/mistral-5-nano.md#drafts-change-the-answers-in-the-official-engine). Not reported upstream yet.
+- **The drafter can change answers with Mistral 5 Nano in long chats**, although drafts should only change the speed. With 43K tokens of context, 4 of 10 answers at temperature 0 differed (official 0.1.100). Short prompts are exact since that version. [Details](models/mistral-5-nano.md#drafts-change-the-answers-in-the-official-engine). Not reported upstream yet.
+- **`--kv-grow` with Mistral 5 Nano on Linux and AMD: raise the limit for open files.** Prompts of 200K tokens failed with "out of memory" although VRAM was free, because every memory chunk keeps a file open. With `ulimit -n 65536` before the start (in systemd `LimitNOFILE=65536`) they worked. Official 0.1.100, 4 of 4 failures without it, none with it. Not reported upstream yet.
 - **Repeated thinking with Mistral 5 Nano:** `reasoning_loop_recovery` can only end the reply with this model. [A small patch](../strata/nemochonk-batching/README.md#repeated-thinking) lets the model answer instead.
+- **Slow reading past 262K tokens with Mistral 5 Nano:** fixed in v0.2.48. In v0.2.47, `NCX_IDX_TILE=32` helps. [Details](models/mistral-5-nano.md#reading-past-262k-tokens-before-v0248)
 - **Own HIP code: wait after freeing VRAM.** The driver needs about 5 ms, and allocating earlier can move other blocks to system RAM and corrupt them. [Details](r9700.md#freed-vram-is-not-free-yet)
 - To test an own engine build, point `STRATA_COMPONENTS_DIR` to a separate folder instead of changing the installed one.
 
 ## My upstream reports
 
-| Item | Topic | State on 30 December 2026 |
+| Item | Topic | State on 31 December 2026 |
 |---|---|---|
 | [PR #9353](https://github.com/Niko1221/Strata/pull/9353) | A picture request waits for the other slot instead of failing with HTTP 400 | shipped in v0.2.31 |
 | [#9409](https://github.com/Niko1221/Strata/issues/9409) | Stale GPU translations after `hipMemUnmap`, with reproducer and workaround | closed on 29 December, listed as fixed in v0.2.45; I have not tested that |
-| [#9381](https://github.com/Niko1221/Strata/issues/9381) | Honour `id_slot` in `strata-q4-lite` | open |
-| [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | open |
-| [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | open |
-| [#11968](https://github.com/Niko1221/Strata/issues/11968) | `strata-nemochonk` built with ROCm 7.10 returns garbage on gfx1201 | open |
+| [#9381](https://github.com/Niko1221/Strata/issues/9381) | Honour `id_slot` in `strata-q4-lite` | closed |
+| [#9537](https://github.com/Niko1221/Strata/issues/9537) | Measurements: chats with pictures re-read the whole prompt | closed |
+| [#10080](https://github.com/Niko1221/Strata/issues/10080) | Measurements: main engine on R9700/Linux | closed |
+| [#11968](https://github.com/Niko1221/Strata/issues/11968) | `strata-nemochonk` built with ROCm 7.10 returns garbage on gfx1201 | fixed in v0.2.48: setup now uses 7.14.1 |
 | [#12326](https://github.com/Niko1221/Strata/issues/12326) | Mistral 5 Nano: `tool_choice: "none"` returns the raw tool call as text since v0.2.45 | fixed in v0.2.47 |
 
 My Qwen4 build contained changes from other contributors' pull requests as well as my own, so I do not publish it. The [batching patch for Mistral 5 Nano](../strata/nemochonk-batching/README.md) is my own work on top of Strata.

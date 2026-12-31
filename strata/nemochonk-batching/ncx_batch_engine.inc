@@ -111,13 +111,21 @@ void Engine::forward_batch(const int* ids, const int* slots, int T, bool window)
     pos = slotmem[(size_t)slot_cur].pos;
 }
 // also for the verify window of a single conversation (bn == 0): row r is then at pos + r. Computed as one block, it differs bitwise from single steps
-void Engine::run_dsa_batch(size_t li, int T) {
+void Engine::run_dsa_batch(size_t li, int T, bool preq) {
     Dsa& d = L[li].dsa;
     auto at = [&](int r) { return bn ? slotmem[(size_t)brow[(size_t)r]].pos + boff[(size_t)r] : pos + r; };
-    qlin(d.wq, d_normed, T, d_dsa_q);
-    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
-    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
-    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    qlin(d.wq, d_normed, T, d_dsa_q, preq);
+    static const bool fuse3 = !std::getenv("NCX_FUSE_BF16_MULTI") || std::atoi(std::getenv("NCX_FUSE_BF16_MULTI")) != 0;
+    if (fuse3 && (H & 7) == 0 && (ATT_HD & 3) == 0 && (IDX_HD & 3) == 0) {  // like run_dsa for up to 8 rows, longer windows in pieces
+        for (int r = 0; r < T; r += 8) {
+            const size_t o = (size_t)r;
+            nc_bf16_linear_tri_bf16(d_normed + o * H, d.wk, d_dsa_k + o * ATT_HD, ATT_HD, d.wv, d_dsa_v + o * ATT_HD, ATT_HD, d.idx_wk, d_idx_k + o * IDX_HD, IDX_HD, std::min(8, T - r), H, st);
+        }
+    } else {
+        bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+        bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+        bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    }
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     bool any = false;
     for (int r = 0; r < T; ++r) any = any || at(r) + 1 > DSA_TOPK;
@@ -126,37 +134,27 @@ void Engine::run_dsa_batch(size_t li, int T) {
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
     }
-    const int smv = nc_device_sm_version(0);
-    for (int r = 0; r < T; ++r) {
-        const size_t R0 = (size_t)r;
-        const SlotMem& m = slotmem[(size_t)(bn ? brow[R0] : slot_cur)];
-        const BLayer& b = m.l[li];
-        const int p0 = at(r);
-        nc_kv_cache_append(d_dsa_k + R0 * ATT_HD, d_dsa_v + R0 * ATT_HD, b.kc, b.vc, p0, 1, ATT_HD, st, kv_type);
-        nc_idx_k_cache_append(d_idx_kn + R0 * IDX_HD, b.ikc, p0, 1, IDX_HD, st);
-        const int32_t* sparse = nullptr;
-        if (p0 + 1 > DSA_TOPK) {
-            int32_t* tk = d_idx_topk + R0 * DSA_TOPK;
-            const bf16* iq = d_idx_q + R0 * IDX_HEADS * IDX_HD;
-            const bf16* iw = d_idx_w + R0 * IDX_HEADS;
-            if (!ncx::launch_dsa_indexer_scores_fast(iq, iw, b.ikc, d_idx_scores, p0, 1, IDX_HEADS, IDX_HD, smv, st))
-                nc_dsa_indexer_topk(iq, iw, b.ikc, d_idx_scores, tk, p0, 1, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch, smv >= 80, true);
-            if (!ncx::launch_topk_par(d_idx_scores, p0 + 1, tk, p0, 1, DSA_TOPK, d_idx_topk_scratch, idx_topk_scratch_words, st))
-                ncx::launch_topk_det_fast(d_idx_scores, p0 + 1, tk, p0, 1, DSA_TOPK, st);
-            sparse = tk;
-        }
-        nc_mqa_attention(d_dsa_q + R0 * ATT_HEADS * ATT_HD, b.kc, b.vc, sparse, DSA_TOPK, d_dsa_o + R0 * ATT_HEADS * ATT_HD, d_split_o, d_split_ml, p0, 1,
-                         ATT_HEADS, ATT_HD, st, nullptr, kv_type, smv >= 80);
+    for (int r = 0; r < T; ++r) {  // Strata's own single step (attend) for each row, only with the slot's cache
+        const BLayer& b = slotmem[(size_t)(bn ? brow[(size_t)r] : slot_cur)].l[li];
+        DsaCache c;
+        c.kc = b.kc; c.vc = b.vc; c.ikc = b.ikc;
+        attend(d, c, at(r), 1, r);
     }
 }
 // verify window of one conversation with the same kernel as a single step. Strata's own path (launch_gdp_verify_ro, launch_gdp_commit) was not bit-exact
 // on gfx1201: answers with drafts differed from answers without, in the official binary too (30 Dec 2026). Here: save the state, compute, and if drafts are
 // rejected, restore it and run the accepted rows through the states again.
-void Engine::gdp_step(size_t li, int slot, const bf16* in, bf16* out, int T) {
+// store the output quantized right away, as the single step does (buffer for 8 rows at most)
+bool Engine::gdp_preq(const Gdp& g, int T, int8_t*& xq, float*& xsc) {
+    if (T <= 8 && g.wo.is_iq() && g.wo.K <= 3072) ncx::hip_act_buf_ptrs(&xq, &xsc);
+    if (!xq || !xsc) { xq = nullptr; xsc = nullptr; }
+    return xq != nullptr;
+}
+void Engine::gdp_step(size_t li, int slot, const bf16* in, bf16* out, int T, int8_t* xq, float* xsc) {
     Gdp& g = L[li].gdp;
     const BLayer& b = slotmem[(size_t)slot].l[li];
     ncx::launch_gdp_fused(in, T, b.q, g.conv_w, b.k, g.conv_w + (size_t)DQ * 4, b.v, g.conv_w + (size_t)(DQ + DK) * 4,
-                          g.A_log, g.dt_bias, b.s, g.o_norm, out, GDP_HEADS, -1e30f, EPS, nullptr, nullptr, nullptr, nullptr, st);
+                          g.A_log, g.dt_bias, b.s, g.o_norm, out, GDP_HEADS, -1e30f, EPS, nullptr, nullptr, nullptr, nullptr, st, xq, xsc);
 }
 static constexpr size_t gdp_snap_bytes() { return (size_t)GDP_HEADS * GDP_V * GDP_QK * 4 + (size_t)(DQ + DK + DV) * 6; }
 bool Engine::gdp_snap_alloc() {  // at start, not in the middle of a step: ~28 MiB per slot
@@ -170,17 +168,20 @@ void Engine::gdp_snap_copy(size_t li, int slot, bool save) {
     const std::pair<void*, size_t> part[] = {{x.s, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4}, {x.q, (size_t)DQ * 6}, {x.k, (size_t)DK * 6}, {x.v, (size_t)DV * 6}};
     for (auto& p : part) { CK(cudaMemcpyAsync(save ? (void*)b : p.first, save ? p.first : (void*)b, p.second, cudaMemcpyDeviceToDevice, st)); b += p.second; }
 }
-void Engine::gdp_window(Layer& l, int T, bool skip_wo) {
+void Engine::gdp_window(Layer& l, int T, bool skip_wo, bool* wo_preq_out) {
     const size_t li = (size_t)(&l - L.data());
     gdp_snap_copy(li, slot_cur, true);
-    gdp_step(li, slot_cur, l.gdp.ver_fused, d_gdp_onorm, T);
-    if (!skip_wo) qlin(l.gdp.wo, d_gdp_onorm, T, d_mixer);
+    int8_t* xq = nullptr; float* xsc = nullptr;
+    const bool pq = wo_preq_out && gdp_preq(l.gdp, T, xq, xsc);
+    gdp_step(li, slot_cur, l.gdp.ver_fused, d_gdp_onorm, T, xq, xsc);
+    if (wo_preq_out) *wo_preq_out = pq;
+    if (!skip_wo) qlin(l.gdp.wo, d_gdp_onorm, T, d_mixer, pq);
 }
-void Engine::gdp_batch(size_t li, const bf16* in, int T) {
+void Engine::gdp_batch(size_t li, const bf16* in, int T, int8_t* xq, float* xsc) {
     for (int r = 0, n; r < T; r += n) {
         for (n = 1; r + n < T && brow[(size_t)(r + n)] == brow[(size_t)r]; ++n) {}
         if (n > 1) gdp_snap_copy(li, brow[(size_t)r], true);
-        gdp_step(li, brow[(size_t)r], in + (size_t)r * GDP_FUSED, d_gdp_onorm + (size_t)r * DG, n);
+        gdp_step(li, brow[(size_t)r], in + (size_t)r * GDP_FUSED, d_gdp_onorm + (size_t)r * DG, n, xq ? xq + (size_t)r * DG : nullptr, xsc ? xsc + (size_t)r * (DG / 32) : nullptr);
     }
 }
 // rows [r0, r0 + T) of the last window belonged to this slot, only the first n of them are valid

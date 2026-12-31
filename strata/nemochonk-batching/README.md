@@ -1,12 +1,12 @@
 # Batching for Mistral 5 Nano in Strata (AMD, HIP)
 
-A patch for `strata-nemochonk` 0.1.99 (Strata v0.2.47) that serves up to 8 conversations at once, lets the context pool grow when it is needed and can keep idle conversations on the SSD. In daily use on one R9700 since 27 December 2026, in this version with 8 slots since the evening of 30 December. The [patch for v0.2.45](https://github.com/nopeee535/r9700-local-llm/tree/c7d528c/strata/nemochonk-batching) is in the history.
+A patch for `strata-nemochonk` 0.1.100 (Strata v0.2.48) that serves up to 8 conversations at once, lets the context pool grow when it is needed and can keep idle conversations on the SSD. In daily use on one R9700 since 27 December 2026, with 8 slots since 30 December, on v0.2.48 since 31 December. Patches for [v0.2.47](https://github.com/nopeee535/r9700-local-llm/tree/8a5cdc2/strata/nemochonk-batching) and [v0.2.45](https://github.com/nopeee535/r9700-local-llm/tree/c7d528c/strata/nemochonk-batching) are in the history.
 
 **Please update if you use an older version of this patch.** It did not wait for the driver after freeing VRAM. That can move parts of the engine to system RAM and may corrupt them. [What happens there](../../docs/r9700.md#freed-vram-is-not-free-yet)
 
-**Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots).
+**Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#update-31-december-2026-strata-v0248-reads-3147--faster).
 
-Upstream has two open pull requests for the same feature, as of 30 December 2026: [#11742](https://github.com/Niko1221/Strata/pull/11742) for one NVIDIA card (draft) and [#12085](https://github.com/Niko1221/Strata/pull/12085) with up to 8 slots and HIP code. A tester ran the second one on an RTX 4090; I know of no test on AMD. For conversations on the SSD, see [#10580](https://github.com/Niko1221/Strata/pull/10580) and [#11616](https://github.com/Niko1221/Strata/pull/11616). Use the official version once it covers your card.
+**Strata v0.2.48 has its own batching** ([#11742](https://github.com/Niko1221/Strata/pull/11742)) for up to 4 requests, but only on NVIDIA cards. On AMD it stops with an error, so this patch is still needed there. Its `--parallel` takes the place of Strata's option. Another pull request with HIP code ([#12085](https://github.com/Niko1221/Strata/pull/12085)) was closed on 31 December and may come back for the new version. The same goes for conversations on the SSD ([#10580](https://github.com/Niko1221/Strata/pull/10580), [#11616](https://github.com/Niko1221/Strata/pull/11616)). Use the official version once it covers your card.
 
 ## What it adds
 
@@ -93,7 +93,7 @@ Strata has a detector for this, `reasoning_loop_recovery`, off by default. With 
 ### Fixes
 
 - **Pictures without thinking:** every follow-up question in such a chat read up to 4,096 tokens again, about 2 s. Fixed.
-- **`tool_choice: "none"` in v0.2.45** returned a raw `[TOOL_CALLS]name[ARGS]{...}` as text. The server kept the tools in the prompt and banned the call with `logit_bias`, which this engine does not have. The patch hides the tools, which costs the cached prefix for this request. v0.2.47 now does the same, so this part of the patch is redundant there.
+- **`tool_choice: "none"` in v0.2.45** returned a raw `[TOOL_CALLS]name[ARGS]{...}` as text. The server kept the tools in the prompt and banned the call with `logit_bias`, which this engine does not have. The patch hides the tools, which costs the cached prefix for this request. Fixed in Strata since v0.2.47.
 - **Fixed slots and strict order:** since v0.2.45, the server handles waiting requests strictly in order. One that waits for its own busy slot would hold back all others, so the patch lets those pass.
 
 My earlier fix for thinking that ended up in the wrong reply is gone. v0.2.45 solves this itself: with the unpatched server, thinking was in the wrong reply in 0 of 106 replayed runs.
@@ -101,8 +101,8 @@ My earlier fix for thinking that ended up in the wrong reply is gone. v0.2.45 so
 ## Build
 
 ```bash
-git clone --branch v0.2.47 --depth 1 https://github.com/Niko1221/Strata.git
-python3 patch-0245.py Strata    # batching, drafts, SSD. Also fits v0.2.47
+git clone --branch v0.2.48 --depth 1 https://github.com/Niko1221/Strata.git
+python3 patch-0248.py Strata    # batching, drafts, SSD
 python3 patch-flex.py Strata    # the growing context pool
 python3 patch-loop.py Strata    # optional: close repeated thinking
 HP=/opt/rocm-7.14.1
@@ -138,9 +138,10 @@ export NCX_PAGEABLE_RAM_GIB=0      # no second RAM area without a limit
 ## Limits
 
 - Only built and tested for gfx1201 on Linux 7.3.8 with one card. The shared pool needs HIP. Older kernels have a [memory mapping problem](../../docs/r9700.md#stale-gpu-translations-before-linux-738).
-- Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. The same holds with drafts (20 of 20) and while the pool grows and shrinks (533 of 533). With CPU experts, output differs between runs anyway, so there I could only check that answers are correct.
+- Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. The same holds with drafts (20 of 20) and while the pool grows and shrinks (533 of 533 on v0.2.47, 463 of 463 on v0.2.48). With CPU experts, output differs between runs anyway, so there I could only check that answers are correct.
 - **Eight slots with a full 1M of context are untested.** I tested 4 × 245K, and 8 × 41K.
-- `patch-flex.py` also applies to v0.2.45, but I only use it with v0.2.47.
+- The patches fit v0.2.48 only. `patch-loop.py` also fits v0.2.47.
+- Three of Strata's own server tests fail with the patch. Two expect that a picture request runs alone, one checks how a slot is picked. Both are changed on purpose.
 - A loan never drops a conversation that fits neither into host RAM nor on the SSD. If the pool is in use, the request changes nothing, so check the free VRAM before you start the other program.
 - Requests with `logit_bias`, `logprobs` or penalties are refused by the server for this model.
 

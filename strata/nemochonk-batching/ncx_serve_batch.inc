@@ -43,7 +43,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         qp->cv.notify_all();
     }).detach();
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=0 mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d batch_slots=%d kv_pool_tokens=%d\n",
+                "expert_cache_mib=0 mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d byield=1 batch_slots=%d kv_pool_tokens=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.nslots, (int)e.pack.experts.size(),
                 g_serve_spec && e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, N, e.kv_pool_tokens);
     std::printf("READY %d stop hold\n", e.max_ctx);
@@ -221,7 +221,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
     if (const char* sd = std::getenv("NCX_SPILL_DIR"); conv_on && sd && *sd && !e.kv_stream_on && !e.sm120_kv_planar && !e.sm120_idx_on) {
         struct stat a {}, b {};
         if (stat("/proc/self/exe", &a) == 0 && stat(model.c_str(), &b) == 0) {
-            const uint64_t f[] = {(uint64_t)a.st_size, (uint64_t)a.st_mtime, (uint64_t)b.st_size, (uint64_t)b.st_mtime, (uint64_t)e.kv_type, VOCAB, n_dsa, n_gdp, row_b, ncx_ckpt_layer_bytes()};
+            const uint64_t f[] = {(uint64_t)a.st_size, (uint64_t)a.st_mtime, (uint64_t)b.st_size, (uint64_t)b.st_mtime, (uint64_t)e.kv_type, VOCAB, n_dsa, n_gdp, row_b, ncx_ckpt_layer_bytes(e)};
             void *x = nullptr, *y = nullptr;
             if (cudaMallocHost(&x, ncx::Spill::PIECE) == cudaSuccess && cudaMallocHost(&y, ncx::Spill::PIECE) == cudaSuccess && ((uintptr_t)x | (uintptr_t)y) % ncx::Spill::PAGE == 0) {
                 sp.buf[0] = (uint8_t*)x; sp.buf[1] = (uint8_t*)y;
@@ -251,7 +251,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         }
     };
     // write a conversation from the bound slot (host_kv == nullptr) or from host RAM to the SSD; true = it is there afterwards
-    auto spill = [&](const std::vector<int>& toks, size_t len, const std::vector<NcxImgSig>& im, const std::vector<NcxCkpt>& all, const std::vector<uint8_t>* host_kv,
+    auto spill = [&](const std::vector<int>& toks, size_t len, const std::vector<NcxImgSig>& im, const std::vector<NcxCkpt>& all, const NcxRawBuf* host_kv,
                      const std::string& owner, int prio, int prompt_len, double hold_s, double last) -> bool {
         const double w = (double)std::time(nullptr), seen = w - (now_s() - last);
         if (!sp.on() || len < sp_min || (sp.keep_s > 0 && w - seen >= sp.keep_s)) return false;
@@ -377,7 +377,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         const double t = now_s();
         std::unique_ptr<Parked> p(new Parked());
         p->owner = c.owner; p->prio = c.prio; p->hold_s = c.hold_s; p->keep_s = c.keep_s; p->last = c.last; p->id = ++park_id;
-        ncx_park_save(e, *p, c.live, im, c.cks);
+        if (!ncx_park_save(e, *p, c.live, im, c.cks)) { std::fprintf(stderr, "[batch] conversation with %zu tokens not parked: no host RAM\n", len); return to_ssd(); }
         p->prompt_len = c.prompt_len > 0 && (size_t)c.prompt_len <= len ? c.prompt_len : (int)len;
         p->used = ++clock;
         parked_bytes += p->total_bytes();
@@ -680,7 +680,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             c.cks.clear();
             sp_rows(se->toks.size(), best, want);
             for (auto& k : se->cks) {
-                ok = ok && k.bytes == ncx_ckpt_layer_bytes() * n_gdp && k.off >= se->toks.size() * row_b * n_dsa;
+                ok = ok && k.bytes == ncx_ckpt_layer_bytes(e) * n_gdp && k.off >= se->toks.size() * row_b * n_dsa;
                 if (k.len > best || (int)got.size() >= max_ckpts) continue;
                 NcxCkpt n;
                 n.toks.assign(se->toks.begin(), se->toks.begin() + (long)k.len);
@@ -711,8 +711,14 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             const double t = now_s();
             size_t b = 0;
             pk->used = ++clock;
-            ncx_park_restore(e, *pk, *ck, b);
-            mt_ok = ck->mtp_ok;
+            if (!ncx_park_restore(e, *pk, *ck, b, mt_ok)) {
+                std::fprintf(stderr, "[batch] parked conversation with %zu tokens does not fit: dropped, will be read again\n", best);
+                for (size_t i = 0; i < parked.size(); ++i) if (parked[i].get() == pk) { unpark(i); break; }
+                wipe(dst);
+                report();
+                again = true;
+                return false;
+            }
             c.cks.clear();
             for (auto& k : pk->ckpts) if (k.toks.size() <= best && (int)c.cks.size() < max_ckpts) c.cks.push_back(k);
             std::fprintf(stderr, "[batch] conversation with %zu tokens restored (%.0f MiB, %.0f ms)\n", best, b / 1048576.0, (now_s() - t) * 1e3);
@@ -777,7 +783,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             e.img_active = false;
             if (mtp_on) {
                 mt_bind(j.c);
-                mtp_prefill_chunk(e, j.ids.data(), j.o, T, j.n, j.have_prev);
+                mtp_prefill_chunk(e, j.ids.data(), j.o, T, j.n, j.have_prev, e.d_final_h);
                 dcopy(mt.h_prev, e.d_final_h + (size_t)(T - 1) * H, hb);
                 j.have_prev = true;
             }
@@ -785,7 +791,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             if (j.o == j.n) e.logits(T - 1, 1);
             CK(cudaStreamSynchronize(e.st));
             pos_sync();
-            if (j.o < j.n && (j.o % 4096 == 0 || j.o == j.pre_tail)) add_ckpt(j.c);
+            if (j.o < j.n && (j.o / 4096 != (j.o - T) / 4096 || j.o == j.pre_tail)) add_ckpt(j.c);
             const double nw = now_s();
             if (nw - j.last_pp > 0.25 || j.o == j.n) {
                 std::printf("PP %d %d %.2f %.2f\n", j.o, j.n, (nw - j.t0) * 1e3, (j.o - j.reused) / std::max(1e-9, nw - j.t0));
@@ -820,7 +826,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         if (j.max_new > 0) fin = emit(j, true);
         if (j.bgen) {
             done_line(j, j.gen, 0, fin ? fin : "continue");
-            std::printf("BADM %d %d\n", j.lane, fin ? 0 : 1);
+            std::printf("BADM %d %d turn=%d\n", j.lane, fin ? 0 : 1, j.pre_tail > 0 ? j.pre_tail : j.n);  // the next turn is sure to find a saved state up to here
         } else if (fin) done_line(j, j.gen, 0, fin);
         std::fflush(stdout);
         if (fin) { release(j); reader.reset(); }
@@ -1126,7 +1132,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             size_t len = 0;
             if (std::get<3>(x)) { e.slot_bind((int)i); len = std::min((size_t)e.pos, cv[i].live.size()) == (size_t)e.pos ? (size_t)e.pos : 0; } else len = parked[i]->toks.size();
             if (len < sp_min) continue;
-            if (now_s() - t0 + (len * row_b * n_dsa + 5 * ncx_ckpt_layer_bytes() * n_gdp) / sp_rate <= most) {
+            if (now_s() - t0 + (len * row_b * n_dsa + 5 * ncx_ckpt_layer_bytes(e) * n_gdp) / sp_rate <= most) {
                 std::vector<NcxImgSig> im;
                 ok = std::get<3>(x) ? imgs_at(cv[i], len, im) && spill_slot(cv[i], im) : spill_parked(*parked[i]);
             }

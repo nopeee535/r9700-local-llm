@@ -2,7 +2,69 @@
 
 Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd), since 30 December [the drafter runs with several slots](#update-30-december-2026-the-drafter-with-up-to-three-writers), and [the context pool grows when needed](#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots).
 
-**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer), and it got [88 % on 50 GPQA Diamond questions](#gpqa-diamond-88--on-50-questions).
+**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). [v0.2.48 reads prompts 31–47 % faster](#update-31-december-2026-strata-v0248-reads-3147--faster) than v0.2.47. On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer), and it got [88 % on 50 GPQA Diamond questions](#gpqa-diamond-88--on-50-questions).
+
+## Update 31 December 2026: Strata v0.2.48 reads 31–47 % faster
+
+Engine 0.1.100 with my [patch](../../strata/nemochonk-batching/README.md) moved to the new version. Same settings as [below](#settings), 210 W. Both builds measured on the same afternoon.
+
+**Reading,** one chat alone, one run each:
+
+| Prompt | v0.2.47 | v0.2.48 | |
+|---|---|---|---|
+| 8K | 2,366 t/s | **3,109 t/s** | +31 % |
+| 32K | 2,397 t/s | **3,275 t/s** | +37 % |
+| 65K | 2,378 t/s | **3,213 t/s** | +35 % |
+| 131K | 2,196 t/s | **3,109 t/s** | +42 % |
+| 252K | 1,900 t/s | **2,570 t/s** | +35 % |
+| 423K | 1,511 t/s | **2,216 t/s** | +47 % |
+
+v0.2.47 ran with [`NCX_IDX_TILE=32`](#reading-past-262k-tokens-before-v0248), otherwise its last value would be far lower. v0.2.48 no longer needs that: 2,187 t/s at 423K without it.
+
+**Writing** is about the same or slightly faster. Total t/s, v0.2.47 → v0.2.48:
+
+| Requests at once | Code | Prose | Editing code |
+|---|---|---|---|
+| 2 | 172 → 184 | 149 → 153 | 231 → 261 |
+| 3 | 196 → 197 | 195 → 201 | 281 → 266 |
+| 4 | 226 → 234 | 229 → 238 | 227 → 236 |
+| 6 | 264 → 282 | 264 → 283 | – |
+| 8 | 296 → 307 | 298 → 309 | – |
+
+Values with three requests vary a lot between runs. Three different tasks at once, eight rounds: 261 → 263 t/s.
+
+**Checks with the patch:**
+- Random test with a growing and shrinking pool, pictures, loans and SSD restores: 463 answers compared with a reference, all identical (CPU experts off).
+- Eight slots with 41K each: 16 of 16 code words right.
+- Two hours of audio next to the model: 172 s instead of 193 s, no errors.
+- The host kept at least 6.2 GiB of RAM free.
+
+### The official engine, one request at a time
+
+Official packages without my patch, `--ctx 524288`, DMTP-5, no `NCX_IDX_TILE`, one run per prompt:
+
+| Prompt | 0.1.99 (v0.2.47) | 0.1.100 (v0.2.48) |
+|---|---|---|
+| 8K | 2,382 t/s | 3,172 t/s |
+| 65K | 2,386 t/s | 3,349 t/s |
+| 131K | 1,966 t/s | 3,209 t/s |
+| 252K | 1,515 t/s | 2,699 t/s |
+| **423K** | **793 t/s** | **2,266 t/s** |
+
+At temperature 0 it writes code at 166–167 t/s and prose at 121–124, faster than my build with one request (125–145 and 109–119). It keeps about 13,800 experts on the card, because it does not reserve context for eight slots. **If you only need one request at a time, use the official engine.**
+
+### Reading past 262K tokens, before v0.2.48
+
+**In v0.2.47 with `--ctx 524288`, reading dropped to about half from token 262,144 on. `NCX_IDX_TILE=32` fixed that for me.** It costs 48 MiB of VRAM. The better fix is v0.2.48.
+
+| New tokens in the request | Before, at about 360K | `NCX_IDX_TILE=32`, at 428K–438K |
+|---|---|---|
+| 1,922 / 2,320 | 408 t/s | **913 t/s** |
+| 739 / 538 | 391 t/s | **775 t/s** |
+
+These are single requests from real work, not a controlled test.
+
+**The cause:** for every new token, the model picks the 2,048 most relevant earlier tokens. The fast way to do this on AMD needed at least 16 new tokens at a time. The buffer for it had a fixed size, so from position 262,144 on only 15 or fewer fit, and Strata silently took the slow way. [#10725](https://github.com/Niko1221/Strata/pull/10725) and [#12075](https://github.com/Niko1221/Strata/pull/12075) in v0.2.48 solve this.
 
 ## Update 30 December 2026, evening: Strata v0.2.47, a context pool that grows, 8 slots
 
@@ -121,7 +183,11 @@ Total t/s for 2 / 3 / 4 requests writing at the same time, mean of two runs. "Mi
 
 ### Drafts change the answers in the official engine
 
-Drafts should only change the speed. On this card they also change the text: with the official 0.1.97 binary at temperature 0, **6 of 6 answers with the drafter differed** from those without it. CPU experts were off (`NCX_CPU_EXPERTS=0`), because with them two runs differ anyway.
+**Update, 31 December 2026 (official 0.1.100):** short prompts are exact now, 20 of 20 answers were the same with and without drafts. With 43K tokens of context, 4 of 10 still differed. My patch gave 10 of 10, at about 5 % less speed.
+
+To compare fairly, load the drafter and switch drafts off with `--spec 0`. Without the drafter, all experts fit on the card, the engine works differently, and 9 of 10 long answers change for that reason alone.
+
+The rest of this section is about 0.1.97. Drafts should only change the speed. On this card they also change the text: with the official 0.1.97 binary at temperature 0, **6 of 6 answers with the drafter differed** from those without it. CPU experts were off (`NCX_CPU_EXPERTS=0`), because with them two runs differ anyway.
 
 The cause is the step that checks several tokens at once in the recurrent layers. It does not compute exactly what single steps compute. My patch uses the kernel of the single step instead: 20 of 20 answers were identical, also next to other conversations. This costs about 3 %, and about 9 % at 90K. `NCX_SPEC_EXACT=0` switches it off.
 
@@ -275,7 +341,7 @@ Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden 
 
 ### Batching: an experiment
 
-**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.47 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
+**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. Since v0.2.48, the official engine can also serve up to 4 requests at once with this model, but [only on NVIDIA cards](../../strata/nemochonk-batching/README.md).
 
 Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
 

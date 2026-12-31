@@ -2,7 +2,7 @@
 
 Measurements, configs and pitfalls from running local models every day on one **AMD Radeon AI PRO R9700 (32 GB, RDNA4, gfx1201)** under Linux, with [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan) and [Strata](https://github.com/Niko1221/Strata) (HIP).
 
-These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 30 December 2026.
+These are notes from one machine, not a benchmark suite. Every table names the date, build and power limit where I recorded them. Software moves fast, so check the build before you compare. Last update: 31 December 2026.
 
 ## Results at a glance
 
@@ -12,7 +12,7 @@ Newest first. **Available context** is what I configured: the limit per request,
 
 | Model | Engine | Date (2026) | Code / prose | Two or more requests | Available context | Largest tested |
 |---|---|---|---|---|---|---|
-| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.47 + DMTP-5, `IQ2_S`, vision | 30 Dec | 106–126 / 101–108 | with [my patch](strata/nemochonk-batching/README.md), 4 requests: 222–228 / 228–229 in total, 8 requests: 297 / 299 | 512K each, 8 slots, 512K shared that grow to 1M | 468K (one chat, v0.2.41), 4 × 245K |
+| [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE, partly in RAM) | Strata v0.2.48 + DMTP-5, `IQ2_S`, vision | 31 Dec | 114–131 / 103–111 | with [my patch](strata/nemochonk-batching/README.md), 4 requests: 234 / 238 in total, 8 requests: 307 / 309 | 512K each, 8 slots, 512K shared that grow to 1M | 468K (one chat, v0.2.41), 4 × 245K |
 | [Mistral 5 Nano 95B](docs/models/mistral-5-nano.md) (MoE) | llama.cpp, `IQ2_S`, text only | 24 Dec | 69 / 86 | – | 128K, one slot | 8K |
 | [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) (dense) | llama.cpp + DFlash-2 | 24 Dec | 74 / 41 | 4 slots: 84–99 in total | 1M each, about 1.25M shared with room for speech models, [1.5M without](docs/models/muse-glimmer-1.5-30b.md#how-much-context-fits) | 248K |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (MoE) | Strata `q4-lite`, own build | 11 Dec | 121–126 / 85–88 | 2 slots: 128–132 / 88–89 in total | 512K each, 512K shared | 375K (one chat, stock 0.1.75.1) |
@@ -54,7 +54,8 @@ Same setups and context sizes as above. The card has 31.9 GiB.
 8. **Limit the RAM of an engine yourself when it runs in a container.** Strata planned with the container's 32 GB and ran the whole host out of memory. [What helped](docs/models/mistral-5-nano.md#read-this-before-you-start-strata)
 9. **On a slow PCIe link, let the CPU compute the experts that do not fit.** Strata only does this by itself with 8 cores or more. [The switch and the numbers](docs/models/mistral-5-nano.md#update-25-december-2026-strata-v0242)
 10. **Build Strata with the ROCm version of the official package.** An older one compiled without errors and produced garbage. [Details](docs/models/mistral-5-nano.md#batching-my-daily-setup)
-11. **Keep idle chats on an SSD.** A chat of 185K tokens takes 1.2 GiB and was back in 0.9–2.6 s. Reading it again takes 131 s. [How it works](strata/nemochonk-batching/README.md#conversations-on-the-ssd)
+11. **Use Strata v0.2.48 or newer for long prompts.** Mistral 5 Nano reads 31–47 % faster than with v0.2.47 here, 423K tokens at 2,216 t/s. [Numbers](docs/models/mistral-5-nano.md#update-31-december-2026-strata-v0248-reads-3147--faster)
+12. **Keep idle chats on an SSD.** A chat of 185K tokens takes 1.2 GiB and was back in 0.9–2.6 s. Reading it again takes 131 s. [How it works](strata/nemochonk-batching/README.md#conversations-on-the-ssd)
 
 ## Contents
 
