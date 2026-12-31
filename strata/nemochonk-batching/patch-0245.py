@@ -1,4 +1,4 @@
-"""Adds batching to strata-nemochonk 0.1.97 (Strata v0.2.45): patch-0245.py <Strata source folder>. Stops if a place does not match exactly.
+"""Adds batching to strata-nemochonk 0.1.97 (Strata v0.2.45), also fits 0.1.99 (v0.2.47): patch-0245.py <Strata source folder>. Stops if a place does not match exactly.
 Contains excerpts from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors."""
 import shutil, sys
 from pathlib import Path
@@ -89,7 +89,7 @@ patch("ncx_vision.hpp", [
  ("struct NcxVisionImpl;\n", "struct NcxVisionImpl;\ninline std::function<bool(size_t)> ncx_vision_room;  // Batching: false = no VRAM\n"),
 ])
 patch("ncx_vision.cu", [
- ("            cudaError_t me = cudaMalloc(&act, off);\n", "            if (ncx_vision_room && !ncx_vision_room(off)) { err = \"no VRAM for the image scratch\"; return false; }\n            cudaError_t me = cudaMalloc(&act, off);\n"),
+ ("            cudaError_t me = cudaMalloc(&act, off);\n", "            while (ncx_vision_room && !ncx_vision_room(off)) {  // split into smaller parts first, then give up\n                if (hc <= 1 && rc <= 256) { err = \"no VRAM for the image scratch\"; return false; }\n                if (hc > 1) { hc /= 2; while (hc > 1 && (16 % hc)) --hc; } else rc = std::max(256, (rc / 2) & ~255);\n                compute_layout(hc, rc);\n            }\n            cudaError_t me = cudaMalloc(&act, off);\n"),
 ])
 # Parking: split copies at chunk borders; on restore clear only the slot, not the whole engine
 patch("ncx_serve.inc", [

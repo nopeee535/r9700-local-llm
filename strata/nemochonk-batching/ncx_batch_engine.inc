@@ -27,7 +27,13 @@ bool Engine::slots_alloc() {
         }
     }
     const size_t want = std::max(per_ctx, per_pool);
-    if (!kvpool.init(0, want)) return false;
+    kv_most = want;
+    if (flex_want()) {
+        size_t m = 0;
+        for (auto& x : slotmem[0].buf) m += x.chunks((size_t)std::max(kv_pool_tokens, std::atoi(std::getenv("NCX_KV_POOL_MAX"))));
+        kv_most = std::max(want, m);
+    }
+    if (!kvpool.init(0, want, kv_most)) return false;
     bytes_state += want * ncx::KvPool::CHUNK;
     slot_cur = -1;
     slot_bind(0);
@@ -61,7 +67,7 @@ size_t Engine::slot_missing(int s, int rows) const { size_t n = 0; for (auto& b 
 bool Engine::slot_grow(int s, int rows) {
     SlotMem& m = slotmem[(size_t)s];
     if (rows <= m.rows) return true;
-    if (slot_missing(s, rows) > kvpool.free_.size()) return false;
+    if (const size_t m = slot_missing(s, rows); m > kvpool.free_.size() && !flex_to_kv(m - kvpool.free_.size())) return false;
     for (auto& b : m.buf) if (!b.grow(kvpool, (size_t)rows)) { std::fprintf(stderr, "[kvpool] mapping failed\n"); std::exit(5); }
     m.rows = rows;
     return true;
@@ -181,4 +187,143 @@ void Engine::gdp_batch(size_t li, const bf16* in, int T) {
 void Engine::gdp_rewind(int slot, int r0, int T, int n) {
     if (n >= T) return;
     for (size_t i = 0; i < L.size(); ++i) if (L[i].mixer == 1) { gdp_snap_copy(i, slot, false); gdp_step(i, slot, L[i].gdp.ver_fused + (size_t)r0 * GDP_FUSED, d_gdp_onorm, n); }
+}
+
+// ---- flexible expert pool (NCX_KV_POOL_MAX=<tokens>): when the context pool gets too small, the expert pool gives up 64 MiB blocks at its end and fills them
+// again from host RAM later. Pictures and other programs get their room the same way (lend in ncx_serve_batch.inc).
+bool Engine::flex_want() const {
+    const char* v = std::getenv("NCX_KV_POOL_MAX");
+    return v && kv_slots > 1 && std::atoi(v) > 0 && !peer && !kv_elastic;
+}
+int Engine::flex_slots(size_t blocks) const {  // this many slots lie completely in the mapped part (the offsets are ascending)
+    const size_t e = flex.end(blocks);
+    int n = (int)(std::partition_point(tier.slot_off.begin(), tier.slot_off.begin() + tier.nhot, [&](size_t o) { return o < e; }) - tier.slot_off.begin());
+    while (n > 0 && tier.slot_off[(size_t)n - 1] + tier.slot_cap[(size_t)n - 1] > e) --n;
+    return n;
+}
+void Engine::flex_ready() {  // after loading: how far may the pool shrink before some experts exist only on disk?
+    if (!flex.on()) return;
+    uint64_t all = 0;
+    for (auto& x : pack.experts) all += x.bytes;
+    const double slack = std::getenv("NCX_FLEX_SLACK_GIB") ? std::atof(std::getenv("NCX_FLEX_SLACK_GIB")) : 1.9;  // prompt reading borrows 1.5 GiB, plus the swap reserve
+    const double need = (double)all - (double)tier.pin_bytes + slack * 1073741824.0;
+    std::vector<double> sum((size_t)tier.nhot + 1, 0.0);
+    for (int s = 0; s < tier.nhot; ++s) sum[(size_t)s + 1] = sum[(size_t)s] + tier.slot_cap[(size_t)s];
+    flex_min = 0;
+    while (flex_min < flex.nmax && sum[(size_t)flex_slots(flex_min)] < need) ++flex_min;
+    std::fprintf(stderr, "[flex] expert pool %.2f GiB fixed + %zu x 64 MiB, %zu of them can be given up; context pool %zu to %zu chunks\n",
+                 flex.fixed / 1073741824.0, flex.nmax, flex.nmax - flex_min, kvpool.base, kv_most);
+}
+static void flex_sync(Engine& e) {
+    for (cudaStream_t s : {e.st, e.st2, e.st3, e.stc}) if (s) CK(cudaStreamSynchronize(s));
+    std::fill(e.promo_pending.begin(), e.promo_pending.end(), 0);
+}
+void Engine::flex_tables() {
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (d_tab_all) {
+        for (size_t s = 0; s < tab_dirty.size(); ++s) if (tab_dirty[s]) tab_flush((int)s);
+        CK(cudaStreamSynchronize(st));
+    }
+}
+size_t Engine::flex_drop(size_t blocks) {  // gives up at most `blocks`, returns how many it was
+    if (!flex.on() || pp_on || flex.mapped() <= flex_min) return 0;
+    blocks = std::min(blocks, flex.mapped() - flex_min);
+    if (!blocks) return 0;
+    const double t0 = now_s();
+    flex_sync(*this);
+    const int was = tier.nhot_active, nh = flex_slots(flex.mapped() - blocks);
+    // An expert without a copy in host RAM moves to the place of one that has a copy: otherwise it could only come back from disk
+    std::vector<int> give;
+    int moved = 0, lost = 0;
+    for (int s = nh; s < was; ++s) {
+        const int g = tier.slot_g[(size_t)s];
+        if (g < 0) continue;
+        tier.res[(size_t)g] = -1;
+        tier.slot_g[(size_t)s] = -1;
+        tab_dirty[(size_t)(g / NEXP)] = 1;
+        if (source_home(g) != HOME_PACK) { tier.last[(size_t)s] = 0; continue; }
+        if (give.empty()) {
+            for (int i = 0; i < nh; ++i) if (const int o = tier.slot_g[(size_t)i]; o < 0 || source_home(o) != HOME_PACK) give.push_back(i);
+            std::sort(give.begin(), give.end(), [&](int a, int b) { return tier.last[(size_t)a] > tier.last[(size_t)b]; });  // at the end: unused for the longest time
+        }
+        const uint32_t b = pack.experts[(size_t)g].bytes;
+        int to = -1;
+        for (size_t i = give.size(); i-- > 0;) if (tier.slot_cap[(size_t)give[i]] >= b) { to = give[i]; give.erase(give.begin() + (long)i); break; }
+        if (to < 0) { ++lost; continue; }
+        if (const int o = tier.slot_g[(size_t)to]; o >= 0) { tier.res[(size_t)o] = -1; tab_dirty[(size_t)(o / NEXP)] = 1; }
+        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)to], tier.d_pool + tier.slot_off[(size_t)s], b, cudaMemcpyDeviceToDevice, st));
+        tier.slot_g[(size_t)to] = g;
+        tier.res[(size_t)g] = to;
+        tier.last[(size_t)to] = tier.last[(size_t)s];
+        tier.last[(size_t)s] = 0;
+        ++moved;
+    }
+    CK(cudaStreamSynchronize(st));
+    tier.nhot_active = nh;
+    flex_tables();
+    flex.drop(blocks);
+    flex_t = now_s();
+    std::fprintf(stderr, "[flex] gave up %zu MiB: experts %d -> %d (%d moved, %d lost), %.0f ms\n", blocks * 64, was, nh, moved, lost, 1e3 * (now_s() - t0));
+    return blocks;
+}
+bool Engine::flex_to_kv(size_t chunks) {  // at least `chunks` new chunks for the context pool, in whole blocks
+    constexpr size_t per = ncx::FlexPool::B / ncx::KvPool::CHUNK;
+    const size_t blocks = (chunks + per - 1) / per;
+    if (!flex.on() || pp_on || kvpool.total + chunks > kv_most || flex.mapped() < flex_min + blocks) return false;
+    if (flex_drop(blocks) != blocks) return false;
+    const size_t want = std::min(blocks * per, kv_most - kvpool.total);
+    if (!kvpool.settle(want * ncx::KvPool::CHUNK)) return false;  // the blocks come back by themselves later
+    const size_t k = kvpool.more(want);
+    if (k < chunks) { std::fprintf(stderr, "[flex] got only %zu of %zu chunks\n", k, want); return false; }
+    std::fprintf(stderr, "[flex] context pool now %zu chunks\n", kvpool.total);
+    return true;
+}
+bool Engine::flex_back() {  // one step back: give up free extra chunks, map one block and fill it with the warmest experts. false = nothing to do
+    constexpr size_t per = ncx::FlexPool::B / ncx::KvPool::CHUNK;
+    if (!flex.on() || pp_on || flex.mapped() >= flex.nmax || now_s() - flex_t < 3.0) return false;
+    const size_t extra = kvpool.total - kvpool.base;
+    if (extra) {
+        const size_t n = std::min(per, extra);
+        if (kvpool.free_.size() >= n + 128) kvpool.less(n);  // 256 MiB stay as a margin, otherwise a block keeps moving back and forth
+        else if (flex.mapped() + (extra + per - 1) / per >= flex.nmax) return false;
+    }
+    size_t f = 0;
+    if (!kvpool.vram_free(f) || f < flex_keep + ncx::FlexPool::B) return false;
+    const double t0 = now_s();
+    if (!flex.add(1)) { flex_t = now_s(); return false; }
+    flex_sync(*this);
+    const int was = tier.nhot_active, nh = flex_slots(flex.mapped());
+    std::map<uint32_t, std::vector<int>> cold;  // per size, the warmest at the end
+    for (size_t g = 0; g < pack.experts.size(); ++g) if (tier.res[g] < 0 && source_home((int)g) == HOME_PINNED) cold[pack.experts[g].bytes].push_back((int)g);
+    for (auto& c : cold) std::sort(c.second.begin(), c.second.end(), [&](int a, int b) { return tier.heat[(size_t)a] < tier.heat[(size_t)b]; });
+    std::vector<int> gs, ss;
+    for (int s = was; s < nh; ++s) {
+        for (auto it = cold.upper_bound(tier.slot_cap[(size_t)s]); it != cold.begin();) {
+            --it;
+            if (it->second.empty()) continue;
+            const int g = it->second.back();
+            it->second.pop_back();
+            gs.push_back(g); ss.push_back(s);
+            tier.res[(size_t)g] = s; tier.slot_g[(size_t)s] = g; tier.last[(size_t)s] = tier.clock;
+            tab_dirty[(size_t)(g / NEXP)] = 1;
+            break;
+        }
+    }
+    tier.nhot_active = nh;
+    const size_t fb = tier.fetch_bytes;
+    if (!gs.empty()) {
+        fetch_experts_batch(gs.data(), ss.data(), (int)gs.size(), stc);
+        CK(cudaEventRecord(ev_copy, stc));
+        CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        CK(cudaStreamSynchronize(stc));
+    }
+    tier.fetch_bytes = fb;
+    flex_tables();
+    flex_ms += 1e3 * (now_s() - t0);
+    ++flex_n;
+    if (flex.mapped() == flex.nmax || !gs.size()) {
+        std::fprintf(stderr, "[flex] taken back: %zu blocks with %.0f ms of paused computing, experts %d, context pool %zu chunks\n", flex_n, flex_ms, nh, kvpool.total);
+        flex_ms = 0; flex_n = 0;
+    }
+    return true;
 }

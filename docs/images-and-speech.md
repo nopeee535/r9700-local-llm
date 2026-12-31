@@ -48,6 +48,8 @@ Qwen3-ASR 1.7B Q8 and Qwen3-TTS 1.7B Q8, both through llama.cpp on Vulkan.
 
 About 80 MiB of the engine still moved to system RAM and stayed there until a restart. These were 2 MiB chunks of the context pool, not experts. It happened when the vision encoder allocated more than 1 GiB at once, even with 257 MiB free. I have not checked whether they return to VRAM when a chat uses them.
 
+**Update, evening of 30 December 2026:** the cause is probably that [freed VRAM is not free at once](r9700.md#freed-vram-is-not-free-yet). In a test program, blocks moved this way could hold wrong data, so please do not use the older versions of my patch. The [current one](../strata/nemochonk-batching/README.md) waits for the driver. It takes the room for speech and pictures from the experts instead of the context pool. The same meeting next to eight slots took 193 s with 19 pictures and no errors, and at least 257 MiB stayed free.
+
 ### Settings
 
 - For `llama-tts`, set `-c 2048 -b 512 -ub 256 -fit off`. The default context took about 4.5 GB, and layers silently moved to the CPU.

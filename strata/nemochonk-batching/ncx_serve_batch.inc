@@ -417,17 +417,24 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         size_t f = 0, spare = 0;
         if (!e.kvpool.vram_free(f)) return false;
         if (f >= need) return true;
-        const size_t n = (need - f + ncx::KvPool::CHUNK - 1) / ncx::KvPool::CHUNK;
+        const size_t n0 = (need - f + ncx::KvPool::CHUNK - 1) / ncx::KvPool::CHUNK;
         for (auto& x : e.slotmem[0].buf) spare += x.chunks(16384);
         spare *= dec.size() + (reader ? 1 : 0);
         auto& fr = e.kvpool.free_;
         const double t = now_s();
+        size_t n = n0;
         if (fr.size() < n + spare) for (int i = 0; i < N; ++i) if (i != a && i != b && !cv[(size_t)i].busy) e.slot_shrink(i, (int)cv[(size_t)i].live.size());
+        if (const size_t have = fr.size() > spare ? fr.size() - spare : 0; n > have) {  // first give up experts, conversations only after that
+            constexpr size_t per = ncx::FlexPool::B / ncx::KvPool::CHUNK;
+            const size_t got = e.flex_drop((n - have + per - 1) / per) * per;
+            if (got >= n) return e.kvpool.settle(need);
+            n -= got;
+        }
         unsigned skip = 0;  // no conversation that does not fit into host RAM is lost for another program
         while (fr.size() < n + spare) { const int v = idle_slot(a, b, held, skip); if (v < 0) return false; if (!evict(v, protect, held)) skip |= 1u << v; }
         const size_t k = e.kvpool.lend(n);
         std::fprintf(stderr, "[kvpool] lent %zu MiB (%.0f ms), %zu of %zu MiB in total\n", k * 2, (now_s() - t) * 1e3, e.kvpool.lent * 2, e.kvpool.total * 2);
-        return k == n;
+        return e.kvpool.settle(need) && k == n;
     };
     bool vis_wait = false;
     int vis_a = -1, vis_b = -1; const NcxParkedConv* vis_p = nullptr;
@@ -435,13 +442,13 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         size_t f = 0;
         if (!e.kvpool.vram_free(f) || lend(bytes + ncx::KvPool::SPARE, vis_a, vis_b, vis_p, true)) return true;
         vis_wait = lease > now_s();  // someone else has the memory right now: try again later
-        return !vis_wait;
+        return !vis_wait && e.kvpool.vram_free(f) && f >= bytes;  // never load without room that is really free
     };
     // room for `tokens` in slot s; takes it from the margins of idle conversations first, then from the oldest idle one
     auto room = [&](int s, int tokens, int keep, const NcxParkedConv* protect) -> bool {
         const int rows = e.slot_rows(tokens);
-        if (rows <= e.slotmem[(size_t)s].rows || e.slot_grow(s, rows)) return true;
-        for (int i = 0; i < N; ++i) if (i != s && !cv[(size_t)i].busy) e.slot_shrink(i, (int)cv[(size_t)i].live.size());
+        if (rows <= e.slotmem[(size_t)s].rows) return true;
+        if (e.slot_missing(s, rows) > e.kvpool.free_.size()) for (int i = 0; i < N; ++i) if (i != s && !cv[(size_t)i].busy) e.slot_shrink(i, (int)cv[(size_t)i].live.size());
         while (!e.slot_grow(s, rows)) {
             const int v = idle_slot(s, keep, true);
             if (v < 0) return false;
@@ -746,7 +753,7 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         j.c = dst;
         j.o = j.reused = (int)best;
         if (best) { std::printf("RESUME %d\n", j.reused); std::fflush(stdout); }
-        if (prefix_cache && !j.img && j.n >= 18) {  // cut before an empty thinking block at the end, as in run_serve_ncx
+        if (prefix_cache && j.n >= 18) {  // cut before an empty thinking block at the end, as in run_serve_ncx; with pictures too, otherwise every follow-up without thinking is read again
             int pt = j.n;
             if (j.ids[(size_t)(pt - 1)] == 35) --pt;
             if (j.ids[(size_t)(pt - 1)] == 34) --pt;
@@ -1035,16 +1042,18 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
         }
         malloc_trim(0);
     };
-    double owe = 0;
+    double owe = 0, flex_next = 0;
+    bool flex_more = false;
+    e.flex_ready();
     for (;;) {
         std::deque<std::string> in;
         {
             std::unique_lock<std::mutex> lk(q.mu);
             if (!reader && dec.empty() && (ctlq.empty() || blocked)) {
                 auto ready = [&]() { return !q.cmds.empty() || q.eof; };
-                const bool back = surplus() > 0;
+                const bool back = surplus() > 0 || flex_more;
                 if (parked.empty() && !e.kvpool.lent && !sp.on()) q.cv.wait(lk, ready);
-                else q.cv.wait_for(lk, std::chrono::milliseconds(back ? (int)std::min(2000.0, std::max(1.0, (next_take - now_s()) * 1e3)) : 2000), ready);
+                else q.cv.wait_for(lk, std::chrono::milliseconds(back ? (int)std::min(2000.0, std::max(1.0, ((surplus() ? next_take : flex_next) - now_s()) * 1e3)) : 2000), ready);
             }
             in.swap(q.cmds);
             if (in.empty() && q.eof) break;
@@ -1085,6 +1094,9 @@ static int run_serve_ncx_batch(Engine& e, int tmax, bool prefix_cache, int max_c
             if (!e.kvpool.reclaim(std::min<size_t>(more, 32))) next_take = now_s() + 1;
             else if (!surplus()) { blocked = false; std::fprintf(stderr, "[kvpool] taken back, still lent %zu of %zu MiB\n", e.kvpool.lent * 2, e.kvpool.total * 2); }
         }
+        // take back experts that were given up, one block (64 MiB) per round
+        const bool flex_due = e.flex.on() && !reader && e.flex.mapped() < e.flex.nmax && now_s() >= flex_next && !surplus() && now_s() >= lease;
+        if (flex_due) { flex_more = e.flex_back(); flex_next = now_s() + (flex_more ? (dec.empty() ? 0 : 0.1) : 1.0); }
         if (!reader && !ctlq.empty() && !blocked) {
             if (ctlq.front().line.rfind("BDROP ", 0) == 0) { drop(std::atoi(ctlq.front().line.c_str() + 6)); ctlq.pop_front(); }
             else if (start(ctlq.front())) ctlq.pop_front();

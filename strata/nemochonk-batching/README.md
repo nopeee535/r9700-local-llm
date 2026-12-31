@@ -1,8 +1,12 @@
 # Batching for Mistral 5 Nano in Strata (AMD, HIP)
 
-A patch for `strata-nemochonk` 0.1.97 (Strata v0.2.45) that serves up to 8 conversations at once and can keep them on the SSD. In daily use on one R9700 with 4 slots since 27 December 2026, with the SSD since 29 December and with the drafter since 30 December. The patch for v0.2.44 is in the [history](https://github.com/nopeee535/r9700-local-llm/tree/fce74a0/strata/nemochonk-batching). **Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#update-30-december-2026-the-drafter-with-up-to-three-writers).
+A patch for `strata-nemochonk` 0.1.99 (Strata v0.2.47) that serves up to 8 conversations at once, lets the context pool grow when it is needed and can keep idle conversations on the SSD. In daily use on one R9700 since 27 December 2026, in this version with 8 slots since the evening of 30 December. The [patch for v0.2.45](https://github.com/nopeee535/r9700-local-llm/tree/c7d528c/strata/nemochonk-batching) is in the history.
 
-Upstream has two open pull requests for the same feature, as of 29 December 2026: [#11742](https://github.com/Niko1221/Strata/pull/11742) for one NVIDIA card (draft) and [#12085](https://github.com/Niko1221/Strata/pull/12085) with up to 8 slots and HIP code. A tester ran the second one on an RTX 4090; I know of no test on AMD. For conversations on the SSD, see [#10580](https://github.com/Niko1221/Strata/pull/10580) and [#11616](https://github.com/Niko1221/Strata/pull/11616). Use the official version once it covers your card.
+**Please update if you use an older version of this patch.** It did not wait for the driver after freeing VRAM. That can move parts of the engine to system RAM and may corrupt them. [What happens there](../../docs/r9700.md#freed-vram-is-not-free-yet)
+
+**Personal patch for one card and one version, not an official Strata feature.** Numbers are on the [model page](../../docs/models/mistral-5-nano.md#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots).
+
+Upstream has two open pull requests for the same feature, as of 30 December 2026: [#11742](https://github.com/Niko1221/Strata/pull/11742) for one NVIDIA card (draft) and [#12085](https://github.com/Niko1221/Strata/pull/12085) with up to 8 slots and HIP code. A tester ran the second one on an RTX 4090; I know of no test on AMD. For conversations on the SSD, see [#10580](https://github.com/Niko1221/Strata/pull/10580) and [#11616](https://github.com/Niko1221/Strata/pull/11616). Use the official version once it covers your card.
 
 ## What it adds
 
@@ -10,15 +14,35 @@ Upstream has two open pull requests for the same feature, as of 29 December 2026
 |---|---|
 | `--parallel N` | Up to 8 slots. Each decode step computes one token per active conversation, plus [drafts](#drafts) |
 | `--kv-pool-tokens M` | One context pool for all slots, handed out in 2 MiB chunks. Each slot can grow to `--ctx` |
+| `NCX_KV_POOL_MAX=<tokens>` | [The pool can grow](#a-context-pool-that-grows) up to this size. Off unless set |
 | `id_slot` in the request | The request runs in this slot and replaces only that conversation |
 | `POST /slots/N?action=erase` | Clears an idle slot. Its conversation moves to host RAM |
 | `cache_owner` in the request | `<name>:<rank>:<hold s>:<keep s>` for the RAM cache. While the hold time runs, only an equal or higher rank (1 = highest) can evict it. After the keep time the memory is freed |
-| `POST /slots/vram-<MiB>-<s>?action=lend` | Frees VRAM for another program, such as speech recognition: gives back unused chunks of the context pool until `<MiB>` are free. Valid for `<s>` seconds. `vram-0-<s>` extends the loan, `vram-0-0` ends it. The engine then takes the memory back itself |
+| `POST /slots/vram-<MiB>-<s>?action=lend` | Frees VRAM for another program, such as speech recognition: gives up experts, or without a growing pool unused chunks of the context pool, until `<MiB>` are free. Valid for `<s>` seconds. `vram-0-<s>` extends the loan, `vram-0-0` ends it. The engine then takes the memory back itself |
 | `--dmtp5` | The [drafter](#drafts), now also with `--parallel` |
 | `NCX_SPILL_DIR` | [Conversations on the SSD](#conversations-on-the-ssd). Off unless set |
 | `/metrics` → `conversation_cache.entries` and `.ssd` | List the conversations in RAM and on the SSD. `POST /slots/rID?action=erase` drops one |
 
 Pictures work in any slot, and the vision encoder frees its scratch memory after each request (it kept up to 1.4 GiB before). While one conversation reads a long prompt, the others keep writing (`NCX_BATCH_SHARE`, `NCX_BATCH_CHUNK`).
+
+### A context pool that grows
+
+A large fixed pool costs speed all the time, because the experts lose that VRAM. With `NCX_KV_POOL_MAX`, the pool starts at `--kv-pool-tokens`. When a chat needs more, the expert pool gives up 64 MiB blocks at its end. Pictures and loans get their room the same way.
+
+- **Giving up is quick,** 1–3 ms in most cases and up to 46 ms in my logs. An expert that has no copy in RAM first moves to another place on the card.
+- **Taking back starts 3 s after the last need,** block by block between decode steps, warmest experts first. 115 blocks (7.2 GiB) took 1.3 s of computing time in total.
+- **It waits for the driver** after every release, [for a good reason](../../docs/r9700.md#freed-vram-is-not-free-yet). If the room does not appear within 500 ms, the request waits and nothing is loaded.
+- **It needs more RAM:** every expert that may leave the card needs a copy there. The engine prints at start how many blocks it can give up.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCX_KV_POOL_MAX` | – | Largest pool in tokens. I use 1048576 |
+| `NCX_FLEX_BLOCKS` | 64 | 64 MiB blocks that may move. I use 96 (6 GiB) |
+| `NCX_FLEX_KEEP_MIB` | 512 | Stays free when experts are taken back. I use 256 |
+| `NCX_FLEX_SLACK_GIB` | 1.9 | Reserve in the RAM calculation. Too small means reading from disk |
+| `NCX_VISION_KEEP_S` | 60 | The vision encoder leaves the card this long after the last picture. Loading takes 3–6 s. I use 300 |
+
+[Numbers](../../docs/models/mistral-5-nano.md#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots)
 
 ### Drafts
 
@@ -56,18 +80,31 @@ An idle conversation first moves to host RAM (`--conversation-cache-mib`). Witho
 
 [Numbers](../../docs/models/mistral-5-nano.md#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd)
 
-### Fixes for v0.2.45
+### Repeated thinking
 
-- **`tool_choice: "none"`** returned a raw `[TOOL_CALLS]name[ARGS]{...}` as text. The server now keeps the tools in the prompt and bans the call with `logit_bias`, which this engine does not have. The patch hides the tools again, as v0.2.44 did. That costs the cached prefix for this request.
-- **Fixed slots and strict order:** v0.2.45 serves waiting requests strictly in order. One that waits for its own busy slot would hold back all others, so the patch lets those pass.
+On 31 December 2026 the model got stuck in its thinking: the same sentence 2,209 times, 16,500 tokens, until I stopped it by hand. Otherwise it would have gone on to the thinking limit of 24,576 tokens.
+
+Strata has a detector for this, `reasoning_loop_recovery`, off by default. With this model it can only end the reply, which leaves an agent without an answer. `patch-loop.py` lets it close the thinking instead, as the thinking budget does, and the model then answers or calls its tool. Add `"reasoning_loop_recovery": "recover"` to the run config.
+
+- **Replayed without a GPU:** the real text from that loop is caught after about an eighth of its length. Among 1,015 stored thinking blocks from my own chats it was the only hit. The next highest value was 0.107, and the threshold is 0.25.
+- **On the card:** closing the thinking and going on works, with an answer and with a tool call. I triggered that with a small thinking budget. **It has not caught a real loop in use yet**, because I could not provoke one in 8 attempts.
+- It only watches the thinking, not the answer, and acts once per reply.
+
+### Fixes
+
+- **Pictures without thinking:** every follow-up question in such a chat read up to 4,096 tokens again, about 2 s. Fixed.
+- **`tool_choice: "none"` in v0.2.45** returned a raw `[TOOL_CALLS]name[ARGS]{...}` as text. The server kept the tools in the prompt and banned the call with `logit_bias`, which this engine does not have. The patch hides the tools, which costs the cached prefix for this request. v0.2.47 now does the same, so this part of the patch is redundant there.
+- **Fixed slots and strict order:** since v0.2.45, the server handles waiting requests strictly in order. One that waits for its own busy slot would hold back all others, so the patch lets those pass.
 
 My earlier fix for thinking that ended up in the wrong reply is gone. v0.2.45 solves this itself: with the unpatched server, thinking was in the wrong reply in 0 of 106 replayed runs.
 
 ## Build
 
 ```bash
-git clone --branch v0.2.45 --depth 1 https://github.com/Niko1221/Strata.git
-python3 patch-0245.py Strata
+git clone --branch v0.2.47 --depth 1 https://github.com/Niko1221/Strata.git
+python3 patch-0245.py Strata    # batching, drafts, SSD. Also fits v0.2.47
+python3 patch-flex.py Strata    # the growing context pool
+python3 patch-loop.py Strata    # optional: close repeated thinking
 HP=/opt/rocm-7.14.1
 cmake -G Ninja -S Strata/engine/src/nemochonk/hip -B build -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH=gfx1201 \
   -DCMAKE_C_COMPILER=$HP/llvm/bin/clang -DCMAKE_CXX_COMPILER=$HP/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=$HP/llvm/bin/clang++ \
@@ -76,14 +113,34 @@ cmake -G Ninja -S Strata/engine/src/nemochonk/hip -B build -DCMAKE_BUILD_TYPE=Re
 cmake --build build --target ncx
 ```
 
-**Use ROCm 7.14.1.** With ROCm 7.10 even the unpatched v0.2.44 source produced garbage here. My build runs with the libraries of the official 0.1.96 package. The official Linux HIP package of 0.1.97 ships a different `libhsa-runtime64`, which is reported to crash at start ([#12253](https://github.com/Niko1221/Strata/issues/12253)). It did start on my machine.
+**Use ROCm 7.14.1.** With ROCm 7.10 even the unpatched v0.2.44 source produced garbage here. My build runs with the libraries of the official package.
 
-Then run it with the patched `terminal/serve/server.py` and add `--parallel 4 --kv-pool-tokens 786432 --kv-resident 0` to `args` and `user_args` of the run config. For the drafter, set `--vram-gib` yourself, because the server chose a limit that was too low here. I use 30.66 with `--ram-gib 10.5`; [31.86 was too much](../../docs/models/mistral-5-nano.md#what-limits-the-vram). Read [the RAM limits](../../docs/models/mistral-5-nano.md#read-this-before-you-start-strata) first.
+Then run it with the patched `terminal/serve/server.py`. Add this to `args` and `user_args` of the run config:
+
+```
+--parallel 8 --kv-pool-tokens 524288 --max-ckpts 5 --kv-resident 0 --vram-gib 31.2 --ram-gib 12.5
+```
+
+And set the environment:
+
+```bash
+export NCX_KV_POOL_MAX=1048576 NCX_FLEX_BLOCKS=96 NCX_FLEX_KEEP_MIB=256 NCX_VISION_KEEP_S=300
+export NCX_SPEC_MULTI=3 NCX_MTP_HOT_EXPERTS=512
+export NCX_CPU_EXPERTS=6           # number of your fast cores
+export NCX_PAGEABLE_RAM_GIB=0      # no second RAM area without a limit
+```
+
+- **Read [the RAM limits](../../docs/models/mistral-5-nano.md#read-this-before-you-start-strata) first.** This setup needs up to 17 GiB of system RAM.
+- **`--max-ckpts 5`** limits the checkpoints per slot. Each takes about 31 MiB of RAM.
+- **A new build deletes the conversations on the SSD** at its first start.
+- The values are for a 32 GB card. Without the growing pool, 31.2 GiB is too much, because pictures and speech then find no room.
 
 ## Limits
 
 - Only built and tested for gfx1201 on Linux 7.3.8 with one card. The shared pool needs HIP. Older kernels have a [memory mapping problem](../../docs/r9700.md#stale-gpu-translations-before-linux-738).
-- Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. The same holds with drafts (20 of 20). With CPU experts, output differs between runs anyway, so there I could only check that answers are correct.
+- Without CPU experts, 2 to 4 conversations gave exactly the same text as each one alone. The same holds with drafts (20 of 20) and while the pool grows and shrinks (533 of 533). With CPU experts, output differs between runs anyway, so there I could only check that answers are correct.
+- **Eight slots with a full 1M of context are untested.** I tested 4 × 245K, and 8 × 41K.
+- `patch-flex.py` also applies to v0.2.45, but I only use it with v0.2.47.
 - A loan never drops a conversation that fits neither into host RAM nor on the SSD. If the pool is in use, the request changes nothing, so check the free VRAM before you start the other program.
 - Requests with `logit_bias`, `logprobs` or penalties are refused by the server for this model.
 

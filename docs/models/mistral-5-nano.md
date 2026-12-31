@@ -1,10 +1,82 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B)
 
-Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd), since 30 December [the drafter runs with several slots](#update-30-december-2026-the-drafter-with-up-to-three-writers).
+Mixture of experts, 95.2B parameters in total and 6.7B active, text and image input. **My daily model since 27 December 2026**, in Strata with [my own batching patch](#batching-my-daily-setup). Since 29 December, [long chats survive on the SSD](#update-29-december-2026-strata-v0245-and-conversations-on-the-ssd), since 30 December [the drafter runs with several slots](#update-30-december-2026-the-drafter-with-up-to-three-writers), and [the context pool grows when needed](#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots).
 
-**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer).
+**Short version:** the 34 GB `IQ2_S` file is the one that suits this card. llama.cpp is fastest for text only. With pictures or long context, Strata is the better choice, but the official engine handles one request at a time and [needs RAM limits](#read-this-before-you-start-strata). On a slow PCIe link, [one switch](#update-25-december-2026-strata-v0242) makes a big difference. On 15 harder tasks it was [level with Muse Glimmer](#quality-compared-with-muse-glimmer), and it got [88 % on 50 GPQA Diamond questions](#gpqa-diamond-88--on-50-questions).
+
+## Update 30 December 2026, evening: Strata v0.2.47, a context pool that grows, 8 slots
+
+Engine 0.1.99 with the new [patch](../../strata/nemochonk-batching/README.md), 210 W, temperature 1.0, German prompts.
+
+**The idea:** context that nobody uses should not cost speed. The context pool now starts at 512K. When chats need more, the expert pool gives up 64 MiB blocks at its end, and the context grows up to 1M. Pictures and speech recognition get their room the same way. Three seconds after the last need, the experts start to come back from RAM.
+
+### Speed
+
+Total t/s for 2 / 3 / 4 requests writing at the same time. Ranges over two series (v0.2.45) and three series (v0.2.47) on the same day.
+
+| Setup | Code | Prose | Editing code | Mixed |
+|---|---|---|---|---|
+| v0.2.45, 768K fixed | 148–149 / 176–177 / 190–192 | 135–140 / 178 / 194 | 226–235 / 214–233 / 202–207 | 138–140 / 191–206 / 170–174 |
+| **v0.2.47, 512K to 1M** | 149–176 / 188–204 / 222–228 | 148–152 / 194 / 228–229 | 184–267 / 197–281 / 227–228 | 154–160 / 196–257 / 220–222 |
+
+More requests at once, one series:
+
+| Requests | Code, total / each | Prose, total / each | Mixed, total / each |
+|---|---|---|---|
+| 4 | 226 / 57 | 225 / 56 | 220 / 55 |
+| 6 | 263 / 44 | 265 / 44 | 254 / 42 |
+| **8** | 297 / 37 | 299 / 37 | 284 / 36 |
+
+- **One request:** 106–126 t/s for code, 101–108 for prose, 235–249 for editing code. Before: 101–113, 94–100 and 195–216.
+- **More experts on the card explain most of it.** 11,973 instead of 9,887 of 14,336 fit while the context pool is small. The same flexible pool on v0.2.45 already gave 212 / 217 / 223 / 200 t/s with four requests.
+- **Prompt reading:** 65K at 2,352 t/s, before about 1,850. v0.2.47 contains the [RDNA4 kernels](#faster-prompt-reading-on-rdna4-three-open-pull-requests) that I had measured at only +7–12 % on v0.2.45. 245K were read at 1,527 t/s. One run each.
+- **Eight is the maximum of the engine.** Drafts still run only with up to three writers.
+
+### With a full pool
+
+Four chats of 245K tokens each, 981K in total. One was read, the other three are copies of it in their own memory, with different endings.
+
+- All four at once wrote 150–152 t/s in total, one alone 97–98.
+- The code word was right in all four, before and after 2.9 GiB were lent for speech recognition.
+- I did this with four slots and before the memory fix below. Eight slots were tested with 8 × 41K: 16 of 16 code words right. **Eight slots with a full 1M are untested.**
+
+### The first version took down my host
+
+During the first load test, the graphics driver moved the whole expert pool to system RAM, and the host killed a VM and a container. Three causes, all fixed in the patch:
+
+1. [Freed VRAM is not free at once](../r9700.md#freed-vram-is-not-free-yet). The patch now waits for the driver.
+2. The vision encoder needs more VRAM than planned, because it loads about 200 single tensors. They now go into one block.
+3. The patch loaded pictures even when it had not found enough room.
+
+As a safety net, the fixed part of the expert pool now consists of 1 GiB pieces, the last one 2–3 GiB. An earlier test had also returned one wrong code word. That fits the same cause, but I cannot prove it.
+
+### Checks after the fix
+
+- **Random test:** 120 rounds with growing, shrinking, pictures, loans and SSD restores. 533 answers were compared with a reference and all were identical (CPU experts off for this).
+- **Two hours of audio** transcribed in 193 s with eight slots and 19 pictures: no errors, at least 257 MiB of VRAM free.
+- **RAM:** the engine peaked at 16.9 GiB with `--max-ckpts 5`, against 17.4 with 8. Checkpoints take about 31 MiB each per slot.
+- **Answers did not get worse:** old and new build had the same score on six short questions, asked 20 times each. The setup also matters: **without thinking 81 of 120 were right, with `low` 120 of 120.** Do not switch thinking off for facts and arithmetic.
+- **First picture after a pause:** 5–9 s, because the encoder has to be loaded. Later ones mostly take less than 1 s.
+
+### Settings
+
+`--parallel 8 --kv-pool-tokens 524288 --max-ckpts 5 --vram-gib 31.2 --ram-gib 12.5 --kv-resident 0`, with `NCX_KV_POOL_MAX=1048576 NCX_FLEX_BLOCKS=96 NCX_FLEX_KEEP_MIB=256 NCX_VISION_KEEP_S=300 NCX_SPEC_MULTI=3 NCX_CPU_EXPERTS=6 NCX_PAGEABLE_RAM_GIB=0` and `MemoryMax=19000M`. With `--ram-gib 12`, the pool stopped growing at about 985K, because every expert that leaves the card needs a copy in RAM.
+
+## GPQA Diamond: 88 % on 50 questions
+
+30 December 2026, evalscope, the first run of a public benchmark here. Still with v0.2.45, `reasoning_effort: high`, at most 32,000 tokens, three requests at a time.
+
+| Correct | Tokens per answer | Time per answer | Speed per request |
+|---|---|---|---|
+| 44 of 50 (88 %) | 5,442 on average | 102 s | 54 t/s |
+
+- **This is a rough value.** The full set has 198 questions. With 50, the 95 % interval goes from about 76 to 94 %.
+- No answer was cut off, and none came back empty.
+- I have not run other models or other quantisations, so I cannot say what `IQ2_S` costs in quality.
 
 ## Update 30 December 2026: the drafter with up to three writers
+
+**Replaced the same evening by [v0.2.47 and a growing pool](#update-30-december-2026-evening-strata-v0247-a-context-pool-that-grows-8-slots).** The drafter part still applies.
 
 Same version (v0.2.45, engine 0.1.97) with a new [patch](../../strata/nemochonk-batching/README.md), 210 W, temperature 1.0, German prompts. The DMTP-5 drafter and prompt lookup (drafts copied from earlier text) now work with four slots.
 
@@ -95,6 +167,8 @@ I now keep conversations for 48 hours on an NVMe SSD, 20 GiB at most. Time until
 
 ### Faster prompt reading on RDNA4: three open pull requests
 
+**All three are part of v0.2.47.** The numbers here are from before that release.
+
 [#12289](https://github.com/Niko1221/Strata/pull/12289), [#12291](https://github.com/Niko1221/Strata/pull/12291) and [#12292](https://github.com/Niko1221/Strata/pull/12292) add new kernels for RDNA4. Their author measured up to +64 % on an RX 9060 XT. All three together in one build of mine, switched on and off, one run each:
 
 | Prompt | Off | On | |
@@ -103,7 +177,7 @@ I now keep conversations for 48 hours on an NVMe SSD, 20 GiB at most. Time until
 | 72K | 1,717 t/s | 1,923 t/s | +12 % |
 | 315K | 981 t/s | 1,047 t/s | +7 % |
 
-Writing did not change (85–86 t/s with one request, 192 with four). I suspect the slow PCIe link: during the 72K prompt, 126 GiB of experts went over it in 37 s. I do not use these patches yet.
+Writing did not change (85–86 t/s with one request, 192 with four). I suspect the slow PCIe link: during the 72K prompt, 126 GiB of experts went over it in 37 s.
 
 ## Batching: my daily setup
 
@@ -201,7 +275,7 @@ Measured with v0.2.41, without CPU experts. KV `q8_0`, about 3.1 GB. The hidden 
 
 ### Batching: an experiment
 
-**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.45 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
+**Outdated, see [my daily setup](#batching-my-daily-setup).** This was the first measurement, a test command in a separate copy of the engine. The official v0.2.47 still runs one request at a time with this model, and `--parallel` has no effect. Upstream has two open pull requests, [#11742](https://github.com/Niko1221/Strata/pull/11742) for NVIDIA and [#12085](https://github.com/Niko1221/Strata/pull/12085), which also contains HIP code.
 
 Each row of a decode step belongs to a different chat. The recurrent and attention layers run in a loop with separate state per chat, everything else runs together. No GPU kernel was changed. Total t/s, greedy, no drafter.
 
@@ -282,10 +356,12 @@ MemoryMax=14G
 MemorySwapMax=0
 ```
 
-With these limits the container used 12–14 GB. With batching, the larger pool and the drafter I use `--ram-gib 10.5` and `MemoryMax=17500M`. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
+With these limits the container used 12–14 GB. With batching, the growing pool and the drafter I use `--ram-gib 12.5` and `MemoryMax=19000M`. `Compact` had 78 % of the experts on the card at 128K, `IQ2_S` 84 %. All Strata speeds on this page were measured this way.
+
+**These limits do not cover everything.** If the card is full, the driver can move VRAM to system RAM, and that is not counted for the service. This took down my host a second time, see [Freed VRAM is not free yet](../r9700.md#freed-vram-is-not-free-yet). For load tests I now run a small watchdog that stops the engine when the host's free RAM falls or `mem_info_gtt_used` jumps.
 
 ## Why I switched from Muse Glimmer
 
-Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 173–208 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
+Until 26 December I stayed with [Muse Glimmer 1.5](muse-glimmer-1.5-30b.md), mainly because it serves four requests at once. With batching, Mistral 5 Nano does the same and writes about twice as fast in total: 220–229 against 84–99 t/s with four requests. On quality the two were [level in my small test](#quality-compared-with-muse-glimmer).
 
-The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs up to 16 GiB of system RAM. Speech recognition and text-to-speech only fit next to it because the engine [lends VRAM](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026) from its context pool. Muse Glimmer remains my way back.
+The price is RAM. Muse Glimmer fits completely on the card, Mistral 5 Nano needs up to 17 GiB of system RAM. Speech recognition and text-to-speech only fit next to it because the engine [lends VRAM](../images-and-speech.md#next-to-mistral-5-nano-28-december-2026). Muse Glimmer remains my way back.

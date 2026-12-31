@@ -14,7 +14,7 @@
 - **Clock.** The card sometimes stays at a low clock ([details](r9700.md#the-clock-sometimes-stays-low)). Older tables may contain such runs. Where I know it, the text says so.
 - **Drafters depend on the text.** Code drafts better than prose, so every drafter result needs both.
 - **Warm-up.** The first request after a start is slower. Newer tests send one or two warm-up requests first.
-- **Quality was not measured in depth.** Needle tests only show that a value can be found again. A few task sets with hidden tests are described on the model pages. They are too small for a ranking.
+- **Quality was not measured in depth.** Needle tests only show that a value can be found again. A few task sets with hidden tests are described on the model pages. They are too small for a ranking. So is the one public benchmark, [50 questions of GPQA Diamond](models/mistral-5-nano.md#gpqa-diamond-88--on-50-questions).
 - **Model file sizes and quality figures** such as KLD come from the model cards, not from my own tests.
 
 ## Before you compare
